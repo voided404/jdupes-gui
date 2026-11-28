@@ -1,10 +1,156 @@
 #!/usr/bin/env python3
 
+import codecs
 import os
+import pty
+import re
 import subprocess
+import sys
+import tempfile
+import termios
+import threading
 import gi
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Gdk
+from gi.repository import Gtk, Gdk, GLib
+
+
+# jdupes only prints its progress indicator when its *stderr* is a terminal.
+# These patterns match the two kinds of progress line it writes:
+#   Scanning: 212 files, 2 items (in 3 specified)
+#   Progress [174/212, 3 pairs matched] 82%
+JDUPES_SCAN_RE = re.compile(r"^Scanning: (\d+) files?, (\d+) \w+")
+JDUPES_HASH_RE = re.compile(r"^Progress \[(\d+)/(\d+), (\d+) pairs? matched\] (\d+)%")
+
+RESULT_BATCH_SIZE = 1000      # result groups added to the tree per idle callback
+
+
+def parse_jdupes_progress(segment):
+    """Return a progress tuple for one jdupes progress segment, or None."""
+    match = JDUPES_HASH_RE.match(segment)
+    if match:
+        done, total, pairs, percent = (int(x) for x in match.groups())
+        return ("hashing", done, total, pairs, percent)
+    match = JDUPES_SCAN_RE.match(segment)
+    if match:
+        return ("scanning", match.group(0))
+    return None
+
+
+class JdupesStderrParser:
+    """Splits jdupes' stderr stream into progress updates and plain messages.
+
+    jdupes redraws its progress line in place with carriage returns, so each
+    newline-terminated line is split on '\\r' and every segment is checked.
+    """
+
+    def __init__(self, progress_cb):
+        self.progress_cb = progress_cb
+        self.messages = []
+        self._pending = ""
+        self._last_progress = None
+
+    def feed(self, text, final=False):
+        self._pending += text
+        while "\n" in self._pending:
+            line, self._pending = self._pending.split("\n", 1)
+            self._handle_line(line)
+
+        if final:
+            if self._pending:
+                self._handle_line(self._pending)
+                self._pending = ""
+        else:
+            # The unfinished line may already hold a fresh progress update.
+            for segment in self._pending.split("\r"):
+                progress = parse_jdupes_progress(segment)
+                if progress:
+                    self._send(progress)
+
+    def _handle_line(self, line):
+        for segment in line.split("\r"):
+            progress = parse_jdupes_progress(segment)
+            if progress:
+                self._send(progress)
+            elif segment.strip():
+                self.messages.append(segment.strip())
+
+    def _send(self, progress):
+        # jdupes repeats the same line while it waits, so only report changes.
+        if progress != self._last_progress:
+            self._last_progress = progress
+            self.progress_cb(progress)
+
+
+def run_jdupes(command, progress_cb=None, on_started=None):
+    """Run jdupes and block until it exits. Call this from a worker thread.
+
+    Results go to a temporary file (so stdout is parsed exactly as before),
+    while stderr is attached to a pseudo-terminal so jdupes emits its progress
+    indicator, which is parsed and passed to progress_cb.
+
+    Returns (stdout_text, returncode, messages).
+    """
+    master, slave = pty.openpty()
+    parser = None
+    try:
+        # Keep bare "\n" line endings instead of the terminal's "\r\n".
+        attrs = termios.tcgetattr(slave)
+        attrs[1] &= ~termios.ONLCR
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+        with tempfile.TemporaryFile() as stdout_file:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_file,
+                stderr=slave,
+            )
+            os.close(slave)
+            slave = None
+            if on_started is not None:
+                on_started(proc)
+
+            parser = JdupesStderrParser(progress_cb or (lambda progress: None))
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            while True:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:  # EIO: jdupes exited and closed the terminal
+                    break
+                if not chunk:
+                    break
+                parser.feed(decoder.decode(chunk))
+            parser.feed(decoder.decode(b"", final=True), final=True)
+
+            returncode = proc.wait()
+            stdout_file.seek(0)
+            stdout_text = stdout_file.read().decode("utf-8")
+    finally:
+        os.close(master)
+        if slave is not None:
+            os.close(slave)
+
+    return stdout_text, returncode, parser.messages
+
+
+def parse_jdupes_groups(output):
+    """Split jdupes output into duplicate groups: lists of lines, blank-line separated.
+
+    A group is a size header followed by at least one file. A lone line such as
+    'No duplicates found.' is not a group.
+    """
+    groups = []
+    current_pack = []
+    for row in output.split('\n'):
+        if row == '':
+            if len(current_pack) >= 2:
+                groups.append(current_pack)
+            current_pack = []
+        else:
+            current_pack.append(row)
+    if len(current_pack) >= 2:
+        groups.append(current_pack)
+    return groups
 	
 
 def num_bytes_to_human_string(num, suffix='B'):
@@ -137,6 +283,13 @@ class SecondSection(Gtk.Box):
 
         self.first_box.update_run_btt_callback = self.update_run_button_enable
 
+        self._running = False   # True while a jdupes worker thread is active
+        self._proc = None       # the jdupes process of the current run
+        self._cancelled = False # set when the window closes during a run
+        self._progress_lock = threading.Lock()
+        self._progress_latest = None
+        self._progress_pending = False
+
         chkboxes = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=15)
         chkboxes.props.margin_left = 10
         chkboxes.props.margin_top = 10
@@ -179,6 +332,16 @@ class SecondSection(Gtk.Box):
 
         self.pack_end(btt_box, False, True, 0)
 
+        # Shown above the buttons only while jdupes is running.
+        self.progress_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.progress_box.props.margin_left = 10
+        self.progress_bar = Gtk.ProgressBar(show_text=True)
+        self.progress_box.pack_start(self.progress_bar, True, True, 0)
+        self.progress_bar.show()
+        self.progress_box.set_no_show_all(True)  # keep it out of show_all() until a run starts
+        self.progress_box.hide()
+        self.pack_end(self.progress_box, False, True, 0)
+
 
     def generate_option(self, checkbox, name, desc):
         box = Gtk.Box(spacing=6)
@@ -192,10 +355,11 @@ class SecondSection(Gtk.Box):
 
 
 
-    def generate_command(self): 
+    def generate_command(self, quiet=False):
 
         command = ["jdupes"]
-        command.append("-q") #quiet
+        if quiet:
+            command.append("-q") #quiet: hide jdupes' progress indicator
         command.append("-S") #size
         command.append("--order=name")
 
@@ -239,55 +403,188 @@ class SecondSection(Gtk.Box):
 
     def copy_command_button_clicked(self, widget):
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        command = self.generate_command()
+        command = self.generate_command(quiet=True)
         commandstring = ""
         for arg in command:
             commandstring += (arg + " ")
         clipboard.set_text(commandstring, -1)
 
 
-    def run_button_clicked(self, widget): #TODO loading button, progress indicator, multithreading
-        
-        self.third_box.file_store.clear() 
+    def run_button_clicked(self, widget):
+        if self._running:
+            return
 
         command = self.generate_command()
-        fdup_out = subprocess.run(command, capture_output=True)
-        fdup_out_list = fdup_out.stdout.decode("utf-8").split('\n') #split rows and remove last newline always empty 
-        
-        list_of_lists = [] 
-        current_pack = []
-        for row in fdup_out_list:
-            if row == '':
-                if len(current_pack) != 0:
-                    list_of_lists.append(current_pack)
-                    current_pack = []
-            else:
-                current_pack.append(row)
+        self._running = True
+        self._cancelled = False
+        self.third_box.show_results(Gtk.TreeStore(bool, str))  # empty the list
+        self.third_box.update_select_all_enable()
+        self.third_box.update_delete_button_enable()
 
-            
-        for pack in list_of_lists:
-            #filename = os.path.basename(pack[0])
-            parent = self.third_box.file_store.append(None, [False, pack[0]]) 
+        self.run_btt.set_sensitive(False)
+        self.progress_bar.set_fraction(0.0)
+        self.progress_bar.set_text("Starting jdupes...")
+        self.progress_box.show()
 
-            deleteflag = False
-            for row in pack[1:]:
-                self.third_box.file_store.append(parent, [deleteflag, row]) 
-                deleteflag = True
-        
-        self.third_box.file_view.expand_all() 
-        self.third_box.recalculate_duped_files_stats() 
-        self.third_box.update_delete_button_enable() 
-        self.third_box.update_select_all_enable() 
-        self.third_box.update_select_all_status()
+        # jdupes runs in a worker thread so the GTK main loop keeps running.
+        # The worker never touches widgets directly: it hands results back
+        # to the main thread with GLib.idle_add().
+        worker = threading.Thread(target=self._jdupes_worker, args=(command,), daemon=True)
+        worker.start()
 
 
-    def update_run_button_enable(self): 
-        if len(self.first_box.list_store) == 0:
-            self.run_btt.set_sensitive(False)
-            self.cp_cmd_btt.set_sensitive(False)
+    def _jdupes_worker(self, command):
+        try:
+            stdout_text, returncode, messages = run_jdupes(
+                command,
+                progress_cb=self._progress_from_worker,
+                on_started=self._set_jdupes_process,
+            )
+            groups = parse_jdupes_groups(stdout_text)
+        except OSError as exc:  # e.g. jdupes is not installed
+            GLib.idle_add(self._on_jdupes_failed, "Could not run jdupes", str(exc))
+            return
+        except UnicodeDecodeError as exc:  # file names must be valid UTF-8
+            GLib.idle_add(self._on_jdupes_failed,
+                          "jdupes output could not be read (file names must be UTF-8)", str(exc))
+            return
+        except Exception as exc:  # anything else: report it rather than hang
+            GLib.idle_add(self._on_jdupes_failed, "jdupes run failed", str(exc))
+            return
+        GLib.idle_add(self._on_jdupes_finished, groups, returncode, messages)
+
+
+    def _set_jdupes_process(self, proc):
+        self._proc = proc
+
+
+    def stop_running_jdupes(self):
+        self._cancelled = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+
+    def _progress_from_worker(self, progress):
+        # Keep only the newest progress value and queue at most one GTK update,
+        # so a fast-moving jdupes cannot flood the main loop with callbacks.
+        with self._progress_lock:
+            self._progress_latest = progress
+            if self._progress_pending:
+                return
+            self._progress_pending = True
+        GLib.idle_add(self._apply_latest_progress)
+
+
+    def _apply_latest_progress(self):
+        with self._progress_lock:
+            progress = self._progress_latest
+            self._progress_pending = False
+        self._show_progress(progress)
+        return False
+
+
+    def _show_progress(self, progress):
+        if progress[0] == "scanning":
+            self.progress_bar.pulse()
+            self.progress_bar.set_text(progress[1])
         else:
-            self.run_btt.set_sensitive(True)
-            self.cp_cmd_btt.set_sensitive(True)
+            _, done, total, pairs, percent = progress
+            self.progress_bar.set_fraction(percent / 100.0)
+            self.progress_bar.set_text(
+                "Hashing: %d of %d files, %d pairs matched (%d%%)" % (done, total, pairs, percent)
+            )
+        return False
+
+
+    def _on_jdupes_finished(self, groups, returncode, messages):
+        self._proc = None
+        if self._cancelled:  # the run was stopped by closing the window
+            self._end_run()
+            return False
+        if returncode != 0:
+            self._show_error("jdupes exited with status %d" % returncode, "\n".join(messages))
+        elif messages:
+            print("\n".join(messages), file=sys.stderr)
+
+        self._populate_results(groups)
+        return False
+
+
+    def _on_jdupes_failed(self, title, message):
+        self._proc = None
+        self._show_error(title, message)
+        self._end_run()
+        return False
+
+
+    def _populate_results(self, groups):
+        # Build the tree a batch at a time from the main loop's idle handler, so
+        # the window keeps redrawing. The store is only shown once it is complete.
+        # GtkTreeStore.append() gets slower with every top-level row (GTK works
+        # out the new row's position by walking the siblings), while prepend()
+        # stays fast. So the groups are inserted last-to-first, which leaves
+        # them in their original order.
+        store = Gtk.TreeStore(bool, str)
+        groups_iter = iter(reversed(groups))
+
+        def add_batch():
+            try:
+                for _ in range(RESULT_BATCH_SIZE):
+                    pack = next(groups_iter, None)
+                    if pack is None:
+                        self.third_box.show_results(store)
+                        self._finish_results()
+                        return False
+                    parent = store.prepend(None, [False, pack[0]])
+                    deleteflag = False
+                    for row in pack[1:]:
+                        store.append(parent, [deleteflag, row])
+                        deleteflag = True
+                return True
+            except Exception as exc:
+                # Never leave the window stuck in the "running" state.
+                self._end_run()
+                self._show_error("Could not show the results", str(exc))
+                return False
+
+        GLib.idle_add(add_batch)
+
+
+    def _finish_results(self):
+        self.third_box.file_view.expand_all()
+        self.third_box.recalculate_duped_files_stats()
+        self.third_box.update_delete_button_enable()
+        self.third_box.update_select_all_enable()
+        self.third_box.update_select_all_status()
+        self._end_run()
+
+
+    def _end_run(self):
+        self._running = False
+        self.progress_box.hide()
+        self.update_run_button_enable()
+
+
+    def _show_error(self, text, secondary=""):
+        dialog = Gtk.MessageDialog(
+            transient_for=self.third_box.mainwindow,
+            flags=0,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.CLOSE,
+            text=text,
+        )
+        if secondary:
+            dialog.format_secondary_text(secondary)
+        dialog.run()
+        dialog.destroy()
+
+
+    def update_run_button_enable(self):
+        has_folders = len(self.first_box.list_store) != 0
+        self.run_btt.set_sensitive(has_folders and not self._running)
+        self.cp_cmd_btt.set_sensitive(has_folders)
+
 
 
 
@@ -366,7 +663,20 @@ class ThirdSection(Gtk.Box):
         self.pack_end(btt_box, False, True, 0)
 
 
+    def show_results(self, store):
+        # Attach a new result store to the view. The filter is created once for
+        # the whole store, instead of re-filtering on every row appended to a
+        # store that is already on screen, which was very slow for large sets.
+        self.file_store = store
+        self.store_filter = store.filter_new()
+        self.store_filter.set_visible_func(self.search_filter_function)
+        self.file_view.set_model(self.store_filter)
+
+
     def search_filter_function(self, model, iter, data):
+        if self.search_string == "":
+            return True  # no search text: every row is visible (fast path, called once per row)
+
         depth = model.get_path(iter).get_depth()
 
         if depth == 1:
@@ -705,7 +1015,7 @@ class GfdupesWindow(Gtk.Window):
     def __init__(self, _title):
         super().__init__(title=_title)
 
-        self.connect("destroy", Gtk.main_quit)
+        self.connect("destroy", self.on_destroy)
         self.set_size_request(700,400)
         self.set_border_width(10)
 
@@ -715,7 +1025,8 @@ class GfdupesWindow(Gtk.Window):
         first_box = FirstSection(mainwindow=self)
         third_box = ThirdSection(mainwindow=self)
         second_box = SecondSection(first=first_box, third=third_box)
-        
+        self.second_box = second_box
+
         stack = Gtk.Stack()
         stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
         #stack.set_transition_duration(350)
@@ -732,6 +1043,12 @@ class GfdupesWindow(Gtk.Window):
         mainbox.pack_start(stack, True, True, 0)
 
         self.show_all()
+
+
+    def on_destroy(self, widget):
+        # Don't leave a jdupes run going after the window has closed.
+        self.second_box.stop_running_jdupes()
+        Gtk.main_quit()
 
     
 

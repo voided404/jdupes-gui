@@ -11,10 +11,13 @@ Make the script executable: ```chmod +x jdupes-gui```
 
 Then run ```./jdupes-gui```
 
-## Known issues
-The application is currently fully functional with no known bugs.
+## Progress and responsiveness
+jdupes runs in a background thread, so the window stays responsive while it searches. While it runs, a progress bar shows jdupes' scanning and hashing progress, and the Run button is disabled. Closing the window stops a running search.
 
-A minor inconvenience is caused by the fact that the script is single-threaded. This causes the application to seemingly hang when running long jobs like searching through large folders or deleting large batches of files. Please be patient, it is still working.
+## Known issues
+Deleting files still runs on the GUI thread, so the window can pause briefly while a large batch is removed.
+
+File names that are not valid UTF-8 cannot be shown, so a search that finds one stops with an error message.
 
 # Screenshots
 <p align="center">
