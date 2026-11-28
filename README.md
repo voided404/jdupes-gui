@@ -11,6 +11,16 @@ Make the script executable: ```chmod +x jdupes-gui```
 
 Then run ```./jdupes-gui```
 
+## Windows
+Run it from an MSYS2 **MINGW64** shell. Install the dependencies there, put `jdupes.exe` on the PATH, and start the app:
+
+```
+pacman -S mingw-w64-x86_64-python-gobject mingw-w64-x86_64-gtk3 mingw-w64-x86_64-python-send2trash
+./jdupes-gui
+```
+
+To build an installer or a portable folder with everything bundled, run `packaging/windows/build-windows.sh` from the same shell. See `packaging/windows/README.md`.
+
 ## Progress and responsiveness
 jdupes runs in a background thread, so the window stays responsive while it searches. While it runs, a progress bar shows jdupes' scanning and hashing progress, and the Run button is disabled. Closing the window stops a running search.
 

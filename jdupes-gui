@@ -2,16 +2,19 @@
 
 import codecs
 import os
-import pty
 import re
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
+
+IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import pty      # progress capture needs a pseudo-terminal (Linux, macOS)
+    import termios
 
 
 # jdupes only prints its progress indicator when its *stderr* is a terminal.
@@ -22,6 +25,10 @@ JDUPES_SCAN_RE = re.compile(r"^Scanning: (\d+) files?, (\d+) \w+")
 JDUPES_HASH_RE = re.compile(r"^Progress \[(\d+)/(\d+), (\d+) pairs? matched\] (\d+)%")
 
 RESULT_BATCH_SIZE = 1000      # result groups added to the tree per idle callback
+MAX_DETAIL_LINES = 500        # jdupes messages shown in an error dialog
+
+# Stop Windows from opening a console window for every jdupes call.
+SUBPROCESS_KW = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {}
 
 
 def parse_jdupes_progress(segment):
@@ -81,56 +88,86 @@ class JdupesStderrParser:
             self.progress_cb(progress)
 
 
+def _read_stderr(read_fd, progress_cb):
+    """Read jdupes' stderr until it closes. Returns the non-progress messages."""
+    parser = JdupesStderrParser(progress_cb or (lambda progress: None))
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    while True:
+        try:
+            chunk = os.read(read_fd, 65536)
+        except OSError:  # EIO on POSIX: jdupes exited and closed the terminal
+            break
+        if not chunk:
+            break
+        parser.feed(decoder.decode(chunk))
+    parser.feed(decoder.decode(b"", final=True), final=True)
+    return parser.messages
+
+
+def decode_jdupes_output(data, ansi_encoding="mbcs"):
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        if IS_WINDOWS:  # Windows builds may write names in the ANSI code page
+            return data.decode(ansi_encoding)
+        raise
+
+
 def run_jdupes(command, progress_cb=None, on_started=None):
     """Run jdupes and block until it exits. Call this from a worker thread.
 
-    Results go to a temporary file (so stdout is parsed exactly as before),
-    while stderr is attached to a pseudo-terminal so jdupes emits its progress
-    indicator, which is parsed and passed to progress_cb.
+    Results go to a temporary file (so stdout is parsed exactly as before).
+    On Linux and macOS, stderr is attached to a pseudo-terminal because jdupes
+    only prints its progress indicator to a terminal; the progress lines are
+    parsed and passed to progress_cb. On Windows there is no pseudo-terminal
+    here, so stderr is a plain pipe: messages are still reported, but jdupes'
+    progress indicator is not shown.
 
     Returns (stdout_text, returncode, messages).
     """
-    master, slave = pty.openpty()
-    parser = None
-    try:
-        # Keep bare "\n" line endings instead of the terminal's "\r\n".
-        attrs = termios.tcgetattr(slave)
-        attrs[1] &= ~termios.ONLCR
-        termios.tcsetattr(slave, termios.TCSANOW, attrs)
-
-        with tempfile.TemporaryFile() as stdout_file:
+    with tempfile.TemporaryFile() as stdout_file:
+        if IS_WINDOWS:
             proc = subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
                 stdout=stdout_file,
-                stderr=slave,
+                stderr=subprocess.PIPE,
+                **SUBPROCESS_KW,
             )
-            os.close(slave)
-            slave = None
-            if on_started is not None:
-                on_started(proc)
+            try:
+                if on_started is not None:
+                    on_started(proc)
+                messages = _read_stderr(proc.stderr.fileno(), progress_cb)
+            finally:
+                proc.stderr.close()
+        else:
+            master, slave = pty.openpty()
+            try:
+                # Keep bare "\n" line endings instead of the terminal's "\r\n".
+                attrs = termios.tcgetattr(slave)
+                attrs[1] &= ~termios.ONLCR
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
 
-            parser = JdupesStderrParser(progress_cb or (lambda progress: None))
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            while True:
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:  # EIO: jdupes exited and closed the terminal
-                    break
-                if not chunk:
-                    break
-                parser.feed(decoder.decode(chunk))
-            parser.feed(decoder.decode(b"", final=True), final=True)
+                proc = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_file,
+                    stderr=slave,
+                )
+                os.close(slave)
+                slave = None
+                if on_started is not None:
+                    on_started(proc)
+                messages = _read_stderr(master, progress_cb)
+            finally:
+                os.close(master)
+                if slave is not None:
+                    os.close(slave)
 
-            returncode = proc.wait()
-            stdout_file.seek(0)
-            stdout_text = stdout_file.read().decode("utf-8")
-    finally:
-        os.close(master)
-        if slave is not None:
-            os.close(slave)
-
-    return stdout_text, returncode, parser.messages
+        returncode = proc.wait()
+        stdout_file.seek(0)
+        stdout_text = decode_jdupes_output(stdout_file.read())
+    return stdout_text, returncode, messages
 
 
 def parse_jdupes_groups(output):
@@ -142,6 +179,7 @@ def parse_jdupes_groups(output):
     groups = []
     current_pack = []
     for row in output.split('\n'):
+        row = row.rstrip('\r')  # Windows builds of jdupes end lines with CRLF
         if row == '':
             if len(current_pack) >= 2:
                 groups.append(current_pack)
@@ -152,6 +190,66 @@ def parse_jdupes_groups(output):
         groups.append(current_pack)
     return groups
 	
+
+def find_jdupes_version():
+    """Return jdupes' version line, or None if jdupes cannot be run."""
+    try:
+        result = subprocess.run(["jdupes", "-v"], capture_output=True, **SUBPROCESS_KW)
+    except OSError:
+        return None
+    text = result.stdout.decode("utf-8", errors="replace").split("\n")[0].strip()
+    return text or "jdupes"
+
+
+def format_jdupes_messages(messages):
+    text = "\n".join(messages[:MAX_DETAIL_LINES])
+    if len(messages) > MAX_DETAIL_LINES:
+        text += "\n... %d more messages" % (len(messages) - MAX_DETAIL_LINES)
+    return text
+
+
+def open_path(path):
+    """Open a file or folder with the default application. Raises OSError on failure."""
+    if IS_WINDOWS:
+        os.startfile(path)
+    else:
+        subprocess.run(["xdg-open", path])
+
+
+def move_to_trash(path):
+    """Move a file to the trash. Raises an exception if that fails."""
+    if IS_WINDOWS:
+        from send2trash import send2trash  # bundled with the Windows build
+        send2trash(path)
+    else:
+        result = subprocess.run(["gio", "trash", path], capture_output=True)
+        if result.returncode != 0:
+            raise OSError(result.stderr.decode("utf-8", errors="replace").strip() or "gio trash failed")
+
+
+def show_message_dialog(parent, text, secondary="", details="", warning=False):
+    """Modal message box. Long details (jdupes messages) go in a scrollable area."""
+    dialog = Gtk.MessageDialog(
+        transient_for=parent,
+        flags=0,
+        message_type=Gtk.MessageType.WARNING if warning else Gtk.MessageType.ERROR,
+        buttons=Gtk.ButtonsType.CLOSE,
+        text=text,
+    )
+    if secondary:
+        dialog.format_secondary_text(secondary)
+    if details:
+        view = Gtk.TextView(editable=False, cursor_visible=False)
+        view.get_buffer().set_text(details)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_min_content_height(160)
+        scrolled.add(view)
+        dialog.get_content_area().pack_start(scrolled, True, True, 6)
+    dialog.show_all()
+    dialog.run()
+    dialog.destroy()
+
 
 def num_bytes_to_human_string(num, suffix='B'):
     for unit in ['','Ki','Mi','Gi','Ti','Pi','Ei','Zi']:
@@ -502,12 +600,15 @@ class SecondSection(Gtk.Box):
         if self._cancelled:  # the run was stopped by closing the window
             self._end_run()
             return False
-        if returncode != 0:
-            self._show_error("jdupes exited with status %d" % returncode, "\n".join(messages))
-        elif messages:
-            print("\n".join(messages), file=sys.stderr)
-
         self._populate_results(groups)
+
+        details = format_jdupes_messages(messages)
+        if returncode != 0:
+            self._show_error("jdupes exited with status %d" % returncode,
+                             "Its messages are listed below." if messages else "", details)
+        elif messages:
+            self._show_error("jdupes reported problems",
+                             "Some files or folders could not be searched.", details, warning=True)
         return False
 
 
@@ -566,18 +667,8 @@ class SecondSection(Gtk.Box):
         self.update_run_button_enable()
 
 
-    def _show_error(self, text, secondary=""):
-        dialog = Gtk.MessageDialog(
-            transient_for=self.third_box.mainwindow,
-            flags=0,
-            message_type=Gtk.MessageType.ERROR,
-            buttons=Gtk.ButtonsType.CLOSE,
-            text=text,
-        )
-        if secondary:
-            dialog.format_secondary_text(secondary)
-        dialog.run()
-        dialog.destroy()
+    def _show_error(self, text, secondary="", details="", warning=False):
+        show_message_dialog(self.third_box.mainwindow, text, secondary, details, warning)
 
 
     def update_run_button_enable(self):
@@ -777,8 +868,7 @@ class ThirdSection(Gtk.Box):
         tree, treeiter = selection.get_selected()
         if treeiter is not None:
             path = tree[treeiter][1]
-            args = ["xdg-open", path]
-            subprocess.run(args)
+            self._open(path)
 
     def open_folder_clicked(self, widget):
         selection = self.file_view.get_selection()
@@ -786,8 +876,13 @@ class ThirdSection(Gtk.Box):
         if treeiter is not None:
             path = tree[treeiter][1]
             folderpath = os.path.dirname(path)
-            args = ["xdg-open", folderpath]
-            subprocess.run(args)
+            self._open(folderpath)
+
+    def _open(self, path):
+        try:
+            open_path(path)
+        except OSError as exc:
+            show_message_dialog(self.mainwindow, "Could not open " + path, str(exc))
 
 
     def delete_selected_clicked(self, widget):
@@ -862,16 +957,18 @@ class ThirdSection(Gtk.Box):
         if response == Gtk.ResponseType.CANCEL:
             return
 
+        failed = {}  # path -> reason, for files that could not be removed
         for file in filenames_to_be_del:
+            try:
+                if response == Gtk.ResponseType.OK:
+                    print("trash " + file)
+                    move_to_trash(file)
 
-            if response == Gtk.ResponseType.OK:
-                print("gio trash " + file)
-                args = ["gio", "trash", file]
-                subprocess.run(args)
-
-            elif response == Gtk.ResponseType.YES:
-                print("rm " + file)
-                os.remove(file)
+                elif response == Gtk.ResponseType.YES:
+                    print("rm " + file)
+                    os.remove(file)
+            except Exception as exc:
+                failed[file] = str(exc)
                 
 
         #now remove entries from file storage
@@ -882,18 +979,21 @@ class ThirdSection(Gtk.Box):
             child_iter = model.iter_children(iter) #get first child
 
             num_of_remaining_childs = 0
+            keep_group = False  # a file in this group could not be removed
 
             while child_iter != None:
                 next_child_iter = model.iter_next(child_iter)
 
-                if model[child_iter][0] == True:
+                if model[child_iter][0] == True and model[child_iter][1] not in failed:
                     model.remove(child_iter)
                 else:
+                    if model[child_iter][1] in failed:
+                        keep_group = True
                     num_of_remaining_childs += 1
 
                 child_iter = next_child_iter
             
-            if num_of_remaining_childs <= 1: #no remaining duplicates, remove last child (if present) and parent
+            if num_of_remaining_childs <= 1 and not keep_group: #no remaining duplicates, remove last child (if present) and parent
                 child_iter = model.iter_children(iter)
                 if child_iter is not None:
                     model.remove(child_iter) #remove child if present
@@ -905,6 +1005,12 @@ class ThirdSection(Gtk.Box):
         self.update_delete_button_enable() 
         self.update_select_all_enable() 
         self.update_select_all_status()
+
+
+        if failed:
+            details = "\n".join(path + ": " + why for path, why in failed.items())
+            show_message_dialog(self.mainwindow, "Some files could not be deleted",
+                                "They are still listed in the results.", details[:20000])
 
 
     def recalculate_duped_files_stats(self):
@@ -1053,32 +1159,21 @@ class GfdupesWindow(Gtk.Window):
     
 
 
-def main():  
-    exists = os.popen("which jdupes").read()
+def main():
+    version = find_jdupes_version()
 
-    version = "jdupes-gui"
-    if exists:
-        version = os.popen("jdupes -v").read().split('\n')[0]
-    
-    window = GfdupesWindow(version)
-    
-    if not exists:
-        dialog = Gtk.MessageDialog(
-            transient_for=window,
-            flags=0,
-            message_type=Gtk.MessageType.ERROR,
-            buttons=Gtk.ButtonsType.CLOSE,
-            text="Jdupes is not installed",
-        )
-        dialog.format_secondary_text(
-            "Please install Jdupes using your distribution package manager.\nIf it is installed make sure it is accessible from command line."
-        )
-        dialog.run()
-        dialog.destroy()
-        exit()
+    window = GfdupesWindow(version or "jdupes-gui")
+
+    if version is None:
+        if IS_WINDOWS:
+            hint = "Put jdupes.exe in the application folder or add its folder to PATH."
+        else:
+            hint = "Please install Jdupes using your distribution package manager.\nIf it is installed make sure it is accessible from command line."
+        show_message_dialog(window, "Jdupes is not installed", hint)
+        sys.exit(1)
 
     Gtk.main()
-    
-    
+
+
 if __name__ == "__main__":
     main()

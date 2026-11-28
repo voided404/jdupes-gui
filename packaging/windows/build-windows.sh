@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Build the Windows installer for jdupes-gui.
+#
+# Run from an MSYS2 "MINGW64" shell in the repository:
+#     packaging/windows/build-windows.sh
+# Output in dist/windows/:
+#     jdupes-gui-setup.exe      installer (Start menu shortcut, uninstaller)
+#     jdupes-gui-portable.zip   the same folder, no installation needed
+set -euo pipefail
+
+JDUPES_VERSION=1.27.3
+APP_VERSION=${APP_VERSION:-1.0.0}
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+HERE=$ROOT/packaging/windows
+OUT=$ROOT/dist/windows
+STAGE=$OUT/jdupes-gui
+MINGW=${MSYSTEM_PREFIX:-/mingw64}
+PY_DIR=$(python -c 'import sys; print("python%d.%d" % sys.version_info[:2])')
+
+pacman -S --needed --noconfirm \
+    mingw-w64-x86_64-python \
+    mingw-w64-x86_64-python-gobject \
+    mingw-w64-x86_64-gtk3 \
+    mingw-w64-x86_64-python-send2trash \
+    mingw-w64-x86_64-gcc \
+    mingw-w64-x86_64-make \
+    mingw-w64-x86_64-nsis \
+    zip
+
+rm -rf "$OUT"
+mkdir -p "$OUT/src" "$STAGE"
+
+# 1. jdupes.exe, from the same upstream release the app was tested with.
+curl -fL -o "$OUT/src/jdupes.tar.gz" \
+    "https://github.com/jbruchon/jdupes/archive/refs/tags/v$JDUPES_VERSION.tar.gz"
+tar -xzf "$OUT/src/jdupes.tar.gz" -C "$OUT/src"
+make -C "$OUT/src/jdupes-$JDUPES_VERSION" CC=gcc LDFLAGS_EXTRA=-static -j"$(nproc)"
+cp "$OUT/src/jdupes-$JDUPES_VERSION/jdupes.exe" "$STAGE/"
+
+# 2. Python and the GTK runtime.
+cp "$MINGW/bin/python.exe" "$MINGW/bin/pythonw.exe" "$STAGE/"
+cp -r "$MINGW/lib/$PY_DIR" "$STAGE/Lib"
+mkdir -p "$STAGE/lib"
+cp -r "$MINGW/lib/girepository-1.0" "$STAGE/lib/"
+cp -r "$MINGW/lib/gdk-pixbuf-2.0" "$STAGE/lib/"
+cp "$MINGW/bin/gdk-pixbuf-query-loaders.exe" "$STAGE/"
+mkdir -p "$STAGE/share/glib-2.0" "$STAGE/share/icons"
+cp -r "$MINGW/share/glib-2.0/schemas" "$STAGE/share/glib-2.0/"
+cp -r "$MINGW/share/icons/Adwaita" "$MINGW/share/icons/hicolor" "$STAGE/share/icons/"
+
+# Every DLL those files need, found by walking their import tables.
+python "$HERE/collect_dlls.py" --search "$MINGW/bin" --target "$STAGE" --objdump objdump \
+    "$STAGE/python.exe" "$STAGE/gdk-pixbuf-query-loaders.exe" \
+    "$STAGE/Lib/site-packages/gi/*.pyd" \
+    "$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll" \
+    "$MINGW/bin/libgtk-3-0.dll" "$MINGW/bin/libgdk-3-0.dll"
+
+# 3. The application: launcher plus the app script, unchanged.
+cp "$HERE/jdupes-gui.pyw" "$ROOT/jdupes-gui" "$STAGE/"
+# Drop test and development folders that are not needed at run time.
+rm -rf "$STAGE/Lib/test" "$STAGE/Lib/idlelib" "$STAGE/Lib/ensurepip"
+
+# 4. Installer and portable archive.
+makensis -DSTAGE="$(cygpath -w "$STAGE")" -DVERSION="$APP_VERSION" \
+    -DOUTFILE="$(cygpath -w "$OUT/jdupes-gui-setup.exe")" "$HERE/installer.nsi"
+(cd "$OUT" && zip -qr jdupes-gui-portable.zip jdupes-gui)
+
+echo "Built $OUT/jdupes-gui-setup.exe"
