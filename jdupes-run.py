@@ -49,6 +49,10 @@ def main():
                     write_io(io_path, value)
                 time.sleep(0.25)
         code = proc.wait()
+        if os.name == "nt":  # final count, so even a short run leaves a reading
+            value = bytes_read(proc._handle)
+            if value is not None:
+                write_io(io_path, value)
     sys.exit(code)
 
 

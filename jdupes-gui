@@ -206,6 +206,10 @@ def _run_jdupes_windows(command, progress_cb, on_started):
             returncode, messages = _run_with_pipe(command, out_path, progress_cb, on_started)
         with open(out_path, "rb") as f:
             data = f.read()
+        if progress_cb is not None:  # the helper's final count, once jdupes has exited
+            final = _read_io(io_path)
+            if final is not None:
+                progress_cb(("io", final, total))
     finally:
         stop.set()
         if poller is not None:
@@ -233,15 +237,20 @@ def candidate_bytes(command):
     return sum(size * count for size, count in sizes.items() if count > 1)
 
 
+def _read_io(io_path):
+    """The byte count the helper last wrote, or None (not written yet, or caught mid-write)."""
+    try:
+        with open(io_path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def _poll_io(io_path, total, progress_cb, stop):
     """Report jdupes's read progress from the counter file the helper writes."""
     last = None
     while not stop.is_set():
-        try:
-            with open(io_path) as f:
-                value = int(f.read().strip())
-        except (OSError, ValueError):  # not written yet, or caught mid-write
-            value = None
+        value = _read_io(io_path)
         if value is not None and value != last:
             last = value
             progress_cb(("io", value, total))
