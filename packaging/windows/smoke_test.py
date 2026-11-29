@@ -60,28 +60,6 @@ def main():
         print("jdupes resolves to:", _which_shutil.which("jdupes"), flush=True)
         if app.IS_WINDOWS:
             print("cmd line:", app.cmd_line_for_jdupes(command, os.path.join(root, "x.out")), flush=True)
-            # TEMPORARY probe: which cmd.exe command lines work on the console path?
-            probe_dir = os.path.join(root, "probe")
-            os.makedirs(probe_dir)
-            original_line = app.cmd_line_for_jdupes
-            cmd_exe = r"C:\Windows\System32\cmd.exe"
-            variants = {
-                "echo": '"%s" /d /c "echo hello 1>OUT"' % cmd_exe,
-                "echo-s": '"%s" /d /s /c "echo hello 1>OUT"' % cmd_exe,
-                "jdupes-V-s": '"%s" /d /s /c "jdupes -V 1>OUT"' % cmd_exe,
-                "jdupes-V-full": '"%s" /d /s /c ""%s" -V 1>OUT"' % (cmd_exe, shutil.which("jdupes")),
-            }
-            for name, template in variants.items():
-                out_path = os.path.join(probe_dir, name + ".out")
-                line = template.replace("OUT", out_path)
-                app.cmd_line_for_jdupes = lambda c, o, _line=line: _line
-                try:
-                    rc, msgs = app._run_in_conpty(["jdupes", "-V"], out_path, lambda *a: None, None)
-                    content = open(out_path, "rb").read()[:200]
-                    print("PROBE %s rc=%s msgs=%s out=%r" % (name, rc, msgs[:3], content), flush=True)
-                except Exception as exc:
-                    print("PROBE %s raised %r" % (name, exc), flush=True)
-            app.cmd_line_for_jdupes = original_line
 
         if app.IS_WINDOWS:
             # Exercise the pseudo console directly so a failure reports its reason.
