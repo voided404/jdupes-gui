@@ -1,0 +1,56 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MSYS2 MINGW64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-python-gobject
+            mingw-w64-x86_64-gtk3
+            mingw-w64-x86_64-python-send2trash
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-nsis
+            make
+            curl
+            zip
+
+      - name: Build installer and portable folder
+        run: packaging/windows/build-windows.sh
+
+      - name: Smoke test (real jdupes runs, pseudo console, links)
+        run: python packaging/windows/smoke_test.py jdupes-gui
+
+      - name: Check the bundled runtime imports GTK
+        run: |
+          export GI_TYPELIB_PATH="$(cygpath -w dist/windows/jdupes-gui/lib/girepository-1.0)"
+          export XDG_DATA_DIRS="$(cygpath -w dist/windows/jdupes-gui/share)"
+          dist/windows/jdupes-gui/python.exe -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version())"
+          dist/windows/jdupes-gui/jdupes.exe -v
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdupes-gui-windows
+          path: |
+            dist/windows/jdupes-gui-setup.exe
+            dist/windows/jdupes-gui-portable.zip
+          if-no-files-found: error
