@@ -249,7 +249,10 @@ def cmd_line_for_jdupes(command, out_path):
     console. Note: cmd.exe expands %NAME% in the arguments, so a file name that
     contains such a pattern will not be found.
     """
-    cmd_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+    # normpath: under MSYS2 SystemRoot can use forward slashes, giving
+    # "C:\Windows/System32/cmd.exe". cmd.exe then reads the "/c" inside
+    # "/cmd.exe" as its command switch and runs md instead of the command.
+    cmd_exe = os.path.normpath(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe"))
     inner = subprocess.list2cmdline(command) + ' 1>"' + out_path + '"'
     return '"%s" /d /s /c "%s"' % (cmd_exe, inner)
 
