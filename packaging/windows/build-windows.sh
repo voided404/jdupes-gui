@@ -68,12 +68,16 @@ mkdir -p "$STAGE/share/glib-2.0" "$STAGE/share/icons"
 cp -r "$MINGW/share/glib-2.0/schemas" "$STAGE/share/glib-2.0/"
 cp -r "$MINGW/share/icons/Adwaita" "$MINGW/share/icons/hicolor" "$STAGE/share/icons/"
 
-# Every DLL those files need, found by walking their import tables.
-python "$HERE/collect_dlls.py" --search "$MINGW/bin" --target "$STAGE" --objdump objdump \
-    "$STAGE/python.exe" "$STAGE/gdk-pixbuf-query-loaders.exe" \
-    "$STAGE/Lib/site-packages/gi/*.pyd" \
-    "$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.dll" \
-    "$MINGW/bin/libgtk-3-0.dll" "$MINGW/bin/libgdk-3-0.dll"
+# Every DLL those files need, found by walking their import tables. This runs
+# the native Windows Python, so every path must be in Windows form (cygpath -w);
+# MSYS paths such as /d/a/... are not understood by glob or os.listdir there.
+W_STAGE=$(cygpath -w "$STAGE")
+W_MINGW=$(cygpath -w "$MINGW")
+python "$HERE/collect_dlls.py" --search "$W_MINGW\\bin" --target "$W_STAGE" --objdump objdump \
+    "$W_STAGE\\python.exe" "$W_STAGE\\gdk-pixbuf-query-loaders.exe" \
+    "$W_STAGE\\Lib\\site-packages\\gi\\*.pyd" \
+    "$W_STAGE\\lib\\gdk-pixbuf-2.0\\2.10.0\\loaders\\*.dll" \
+    "$W_MINGW\\bin\\libgtk-3-0.dll" "$W_MINGW\\bin\\libgdk-3-0.dll"
 
 # 3. The application: launcher plus the app script, unchanged.
 cp "$HERE/jdupes-gui.pyw" "$ROOT/jdupes-gui" "$STAGE/"
