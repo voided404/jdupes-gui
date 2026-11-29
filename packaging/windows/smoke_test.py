@@ -75,7 +75,7 @@ def main():
                 check(False, "pseudo console could be created: %s" % exc)
             finally:
                 # TEMPORARY: the helper's stderr diagnostic
-                for suffix in (".diag", ".probe", ".probe2"):
+                for suffix in (".diag", ".probe"):
                     try:
                         with open(out_path + suffix) as f:
                             print("INFO diag%s: %s" % (suffix, f.read().replace("\n", " | ")), flush=True)
