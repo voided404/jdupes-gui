@@ -36,10 +36,33 @@ def write_io(io_path, value):
         f.write(str(value))
 
 
+def diagnose(diag_path, probe_path):
+    """TEMPORARY: record what stderr is in this process and in a child started the
+    same way as jdupes (stderr inherited, stdout and stdin not redirected to it)."""
+    lines = ["helper isatty(2)=%s" % os.isatty(2)]
+    if os.name == "nt":
+        import msvcrt
+        handle = msvcrt.get_osfhandle(2)
+        lines.append("helper handle2=%s GetFileType=%s" % (
+            handle, ctypes.windll.kernel32.GetFileType(ctypes.c_void_p(handle))))
+    code = "import os,sys; open(sys.argv[1],'w').write('child isatty(2)=%s' % os.isatty(2))"
+    subprocess.run([sys.executable, "-c", code, probe_path],
+                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    try:
+        with open(probe_path) as f:
+            lines.append(f.read())
+    except OSError:
+        lines.append("child probe did not run")
+    with open(diag_path, "w") as f:
+        f.write("\n".join(lines))
+
+
 def main():
     out_path = sys.argv[1]
     command = sys.argv[2:]
     io_path = out_path + ".io"
+    if os.name == "nt":
+        diagnose(out_path + ".diag", out_path + ".probe")
     with open(out_path, "wb") as out:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out)
         if os.name == "nt":

@@ -74,6 +74,17 @@ def main():
             except app._ConPTYUnavailable as exc:
                 check(False, "pseudo console could be created: %s" % exc)
             finally:
+                # TEMPORARY: the helper's stderr diagnostic
+                for suffix in (".diag", ".probe"):
+                    try:
+                        with open(out_path + suffix) as f:
+                            print("INFO diag%s: %s" % (suffix, f.read().replace("\n", " | ")), flush=True)
+                    except OSError:
+                        print("INFO diag%s: missing" % suffix, flush=True)
+                    try:
+                        os.remove(out_path + suffix)
+                    except OSError:
+                        pass
                 os.remove(out_path)
 
         events = []
