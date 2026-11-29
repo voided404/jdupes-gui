@@ -23,6 +23,7 @@ pacman -S --needed --noconfirm \
     mingw-w64-x86_64-gtk3 \
     mingw-w64-x86_64-python-send2trash \
     mingw-w64-x86_64-gcc \
+    make \
     mingw-w64-x86_64-make \
     mingw-w64-x86_64-nsis \
     zip
@@ -30,12 +31,25 @@ pacman -S --needed --noconfirm \
 rm -rf "$OUT"
 mkdir -p "$OUT/src" "$STAGE"
 
-# 1. jdupes.exe, from the same upstream release the app was tested with.
+# 1. jdupes.exe, from the same upstream release the app was tested with, and the
+#    libjodycode library it needs (jdupes 1.27.3 is built against libjodycode 3.1).
+#    Both tarballs are the upstream sources as published in the Ubuntu archive.
 curl -fL -o "$OUT/src/jdupes.tar.gz" \
-    "https://github.com/jbruchon/jdupes/archive/refs/tags/v$JDUPES_VERSION.tar.gz"
+    "http://archive.ubuntu.com/ubuntu/pool/universe/j/jdupes/jdupes_$JDUPES_VERSION.orig.tar.gz"
+curl -fL -o "$OUT/src/libjodycode.tar.gz" \
+    "http://archive.ubuntu.com/ubuntu/pool/universe/libj/libjodycode/libjodycode_3.1.orig.tar.gz"
 tar -xzf "$OUT/src/jdupes.tar.gz" -C "$OUT/src"
-make -C "$OUT/src/jdupes-$JDUPES_VERSION" CC=gcc LDFLAGS_EXTRA=-static -j"$(nproc)"
-cp "$OUT/src/jdupes-$JDUPES_VERSION/jdupes.exe" "$STAGE/"
+JDUPES_SRC="$OUT/src/jdupes-$JDUPES_VERSION"
+# jdupes looks for libjodycode in ../libjodycode, next to its own directory.
+mkdir -p "$OUT/src/libjodycode"
+tar -xzf "$OUT/src/libjodycode.tar.gz" -C "$OUT/src/libjodycode" --strip-components=1
+
+# OS=Windows_NT is how upstream selects its Windows code; the Makefiles then try
+# to link a shared library, so only the object files are built here and the
+# program is linked by hand as a static, Unicode-entry (-municode) executable.
+make -C "$OUT/src/libjodycode" OS=Windows_NT CC=gcc AR=ar staticlib
+make -C "$JDUPES_SRC" OS=Windows_NT CC=gcc -k -j"$(nproc)" || true
+gcc -O2 -static -municode "$JDUPES_SRC"/*.o "$OUT/src/libjodycode/libjodycode.a" -o "$STAGE/jdupes.exe"
 
 # 2. Python and the GTK runtime.
 cp "$MINGW/bin/python.exe" "$MINGW/bin/pythonw.exe" "$STAGE/"

@@ -22,12 +22,22 @@ pacman -S mingw-w64-x86_64-python-gobject mingw-w64-x86_64-gtk3 mingw-w64-x86_64
 To build an installer or a portable folder with everything bundled, run `packaging/windows/build-windows.sh` from the same shell. See `packaging/windows/README.md`.
 
 ## Progress and responsiveness
-jdupes runs in a background thread, so the window stays responsive while it searches. While it runs, a progress bar shows jdupes' scanning and hashing progress, and the Run button is disabled. Closing the window stops a running search.
+jdupes runs in a background thread, so the window stays responsive while it searches. While it runs, a progress bar shows jdupes' scanning and hashing progress, and the Run button is disabled. **Cancel** stops a search; a search only reads files, so nothing is changed.
+
+## Replacing duplicates
+In the **3. Duplicate Files** tab, tick the copies you want to replace in each group and leave one copy unticked to keep it. Then:
+
+- **Replace with links** replaces each ticked copy with a link to the unticked copy. The link type is chosen in the drop-down, and it defaults to **hard links**. Hard links share one copy of the data, so changing one file changes all of its links. Symbolic links break if the kept copy is moved or deleted.
+- **Delete selected** deletes the ticked copies, or moves them to the trash.
+
+Each link is created under a temporary name and then moved over the copy, so a file is never missing. Cancel stops after the file in progress. Files already handled stay handled, and the rest are left as they were.
+
+After each operation a summary shows how much space was saved, and the bottom bar keeps a running total for the current search. Space is only freed when a file was its last name, so a copy that already has another name frees nothing. Moving a file to the trash frees nothing until the trash is emptied.
 
 ## Known issues
-Deleting files still runs on the GUI thread, so the window can pause briefly while a large batch is removed.
-
 File names that are not valid UTF-8 cannot be shown, so a search that finds one stops with an error message.
+
+On Windows, jdupes' progress is read through a pseudo console (Windows 10 version 1809 or later). Without one, the search still works and its messages are shown, but the progress bar only pulses.
 
 # Screenshots
 <p align="center">

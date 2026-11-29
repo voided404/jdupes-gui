@@ -3,10 +3,12 @@
 import codecs
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk, Gdk, GLib
@@ -29,6 +31,14 @@ MAX_DETAIL_LINES = 500        # jdupes messages shown in an error dialog
 
 # Stop Windows from opening a console window for every jdupes call.
 SUBPROCESS_KW = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {}
+
+LINK_HARD = "hard"
+LINK_SYMBOLIC = "symbolic"
+
+# Terminal escape sequences (Windows pseudo console output) and the start of one
+# that a chunk boundary has cut off.
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+PARTIAL_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*|\][^\x07\x1b]*)?")
 
 
 def parse_jdupes_progress(segment):
@@ -88,20 +98,41 @@ class JdupesStderrParser:
             self.progress_cb(progress)
 
 
-def _read_stderr(read_fd, progress_cb):
-    """Read jdupes' stderr until it closes. Returns the non-progress messages."""
+def _read_stderr(read_fd, progress_cb, strip_ansi=False):
+    """Read jdupes' stderr until it closes. Returns the non-progress messages.
+
+    With strip_ansi (Windows pseudo console), terminal escape sequences are
+    removed first and treated as line breaks, so the progress parser sees
+    plain text.
+    """
     parser = JdupesStderrParser(progress_cb or (lambda progress: None))
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    carry = ""
     while True:
         try:
             chunk = os.read(read_fd, 65536)
-        except OSError:  # EIO on POSIX: jdupes exited and closed the terminal
+        except OSError:  # EIO on POSIX, or a broken pipe: the stream has ended
             break
         if not chunk:
             break
-        parser.feed(decoder.decode(chunk))
-    parser.feed(decoder.decode(b"", final=True), final=True)
+        text = decoder.decode(chunk)
+        if strip_ansi:
+            text, carry = _split_incomplete_escape(carry + text)
+            text = ANSI_RE.sub("\r", text)
+        parser.feed(text)
+    text = decoder.decode(b"", final=True)
+    if strip_ansi:
+        text = ANSI_RE.sub("\r", carry + text)
+    parser.feed(text, final=True)
     return parser.messages
+
+
+def _split_incomplete_escape(text):
+    """Hold back an escape sequence that the current chunk cuts off."""
+    start = text.rfind("\x1b")
+    if start != -1 and PARTIAL_ESC_RE.fullmatch(text[start:]):
+        return text[:start], text[start:]
+    return text, ""
 
 
 def decode_jdupes_output(data, ansi_encoding="mbcs"):
@@ -116,58 +147,241 @@ def decode_jdupes_output(data, ansi_encoding="mbcs"):
 def run_jdupes(command, progress_cb=None, on_started=None):
     """Run jdupes and block until it exits. Call this from a worker thread.
 
-    Results go to a temporary file (so stdout is parsed exactly as before).
-    On Linux and macOS, stderr is attached to a pseudo-terminal because jdupes
-    only prints its progress indicator to a terminal; the progress lines are
-    parsed and passed to progress_cb. On Windows there is no pseudo-terminal
-    here, so stderr is a plain pipe: messages are still reported, but jdupes'
-    progress indicator is not shown.
-
-    Returns (stdout_text, returncode, messages).
+    Returns (stdout_text, returncode, messages). Progress lines are parsed from
+    stderr and passed to progress_cb. Results are read from stdout only, so they
+    are the same on every platform, and progress can never change them.
     """
+    if IS_WINDOWS:
+        return _run_jdupes_windows(command, progress_cb, on_started)
+    return _run_jdupes_posix(command, progress_cb, on_started)
+
+
+def _run_jdupes_posix(command, progress_cb, on_started):
+    """jdupes prints progress only when its stderr is a terminal, so stderr gets a pty."""
     with tempfile.TemporaryFile() as stdout_file:
-        if IS_WINDOWS:
+        master, slave = pty.openpty()
+        try:
+            # Keep bare "\n" line endings instead of the terminal's "\r\n".
+            attrs = termios.tcgetattr(slave)
+            attrs[1] &= ~termios.ONLCR
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
             proc = subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
                 stdout=stdout_file,
-                stderr=subprocess.PIPE,
-                **SUBPROCESS_KW,
+                stderr=slave,
             )
-            try:
-                if on_started is not None:
-                    on_started(proc)
-                messages = _read_stderr(proc.stderr.fileno(), progress_cb)
-            finally:
-                proc.stderr.close()
-        else:
-            master, slave = pty.openpty()
-            try:
-                # Keep bare "\n" line endings instead of the terminal's "\r\n".
-                attrs = termios.tcgetattr(slave)
-                attrs[1] &= ~termios.ONLCR
-                termios.tcsetattr(slave, termios.TCSANOW, attrs)
-
-                proc = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=stdout_file,
-                    stderr=slave,
-                )
+            os.close(slave)
+            slave = None
+            if on_started is not None:
+                on_started(proc)
+            messages = _read_stderr(master, progress_cb)
+        finally:
+            os.close(master)
+            if slave is not None:
                 os.close(slave)
-                slave = None
-                if on_started is not None:
-                    on_started(proc)
-                messages = _read_stderr(master, progress_cb)
-            finally:
-                os.close(master)
-                if slave is not None:
-                    os.close(slave)
 
         returncode = proc.wait()
         stdout_file.seek(0)
         stdout_text = decode_jdupes_output(stdout_file.read())
     return stdout_text, returncode, messages
+
+
+def _run_jdupes_windows(command, progress_cb, on_started):
+    fd, out_path = tempfile.mkstemp(prefix="jdupes-", suffix=".out")
+    os.close(fd)
+    try:
+        try:
+            returncode, messages = _run_in_conpty(command, out_path, progress_cb, on_started)
+        except _ConPTYUnavailable:
+            returncode, messages = _run_with_pipe(command, out_path, progress_cb, on_started)
+        with open(out_path, "rb") as f:
+            data = f.read()
+    finally:
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+    return decode_jdupes_output(data), returncode, messages
+
+
+def _run_with_pipe(command, out_path, progress_cb, on_started):
+    """Fallback without a pseudo console: messages are still reported, progress is not."""
+    with open(out_path, "wb") as out:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.PIPE,
+            **SUBPROCESS_KW,
+        )
+        try:
+            if on_started is not None:
+                on_started(proc)
+            messages = _read_stderr(proc.stderr.fileno(), progress_cb)
+        finally:
+            proc.stderr.close()
+        returncode = proc.wait()
+    return returncode, messages
+
+
+class _ConPTYUnavailable(Exception):
+    """A pseudo console could not be set up, so jdupes runs without progress."""
+
+
+class _ConPTYProcess:
+    """Stands in for subprocess.Popen for the cmd.exe that runs jdupes in a pseudo console."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
+
+
+def cmd_line_for_jdupes(command, out_path):
+    """Command line for cmd.exe: jdupes writes its results to out_path, and its
+    stderr (which carries the progress) stays on the console.
+
+    Going through cmd.exe is what lets stdout go to a file while stderr stays a
+    console. Note: cmd.exe expands %NAME% in the arguments, so a file name that
+    contains such a pattern will not be found.
+    """
+    cmd_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+    inner = subprocess.list2cmdline(command) + ' 1>"' + out_path + '"'
+    return '"%s" /d /s /c "%s"' % (cmd_exe, inner)
+
+
+def _run_in_conpty(command, out_path, progress_cb, on_started):
+    """Run jdupes with stderr on a Windows pseudo console (ConPTY, Windows 10 1809+).
+    Returns (returncode, messages). Raises _ConPTYUnavailable, before anything
+    has started, if the console cannot be created.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+        ]
+
+    class STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
+
+    try:
+        import msvcrt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreatePseudoConsole  # raises AttributeError on Windows older than 1809
+    except (AttributeError, ImportError, OSError) as exc:
+        raise _ConPTYUnavailable(str(exc))
+
+    HANDLE, DWORD, BOOL = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+    P = ctypes.POINTER
+    k32.CreatePipe.argtypes = [P(HANDLE), P(HANDLE), ctypes.c_void_p, DWORD]
+    k32.CreatePipe.restype = BOOL
+    k32.CreatePseudoConsole.argtypes = [DWORD, HANDLE, HANDLE, DWORD, P(HANDLE)]
+    k32.CreatePseudoConsole.restype = ctypes.c_long
+    k32.ClosePseudoConsole.argtypes = [HANDLE]
+    k32.ClosePseudoConsole.restype = None
+    k32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, DWORD, DWORD, P(ctypes.c_size_t)]
+    k32.InitializeProcThreadAttributeList.restype = BOOL
+    k32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, DWORD, ctypes.c_size_t, ctypes.c_void_p,
+                                              ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+    k32.UpdateProcThreadAttribute.restype = BOOL
+    k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    k32.DeleteProcThreadAttributeList.restype = None
+    k32.CreateProcessW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                   BOOL, DWORD, ctypes.c_void_p, ctypes.c_void_p,
+                                   P(STARTUPINFOEXW), P(PROCESS_INFORMATION)]
+    k32.CreateProcessW.restype = BOOL
+    k32.WaitForSingleObject.argtypes = [HANDLE, DWORD]
+    k32.WaitForSingleObject.restype = DWORD
+    k32.GetExitCodeProcess.argtypes = [HANDLE, P(DWORD)]
+    k32.GetExitCodeProcess.restype = BOOL
+    k32.CloseHandle.argtypes = [HANDLE]
+    k32.CloseHandle.restype = BOOL
+
+    in_read, in_write, out_read, out_write = HANDLE(), HANDLE(), HANDLE(), HANDLE()
+    hpc = HANDLE()
+    if not (k32.CreatePipe(ctypes.byref(in_read), ctypes.byref(in_write), None, 0)
+            and k32.CreatePipe(ctypes.byref(out_read), ctypes.byref(out_write), None, 0)):
+        raise _ConPTYUnavailable("CreatePipe failed")
+    columns, rows = 1000, 50
+    hr = k32.CreatePseudoConsole(columns | (rows << 16), in_read, out_write, 0, ctypes.byref(hpc))
+    k32.CloseHandle(in_read)   # the pseudo console keeps its own copies
+    k32.CloseHandle(out_write)
+    if hr != 0:
+        k32.CloseHandle(in_write)
+        k32.CloseHandle(out_read)
+        raise _ConPTYUnavailable("CreatePseudoConsole failed: 0x%08X" % (hr & 0xFFFFFFFF))
+
+    size = ctypes.c_size_t(0)
+    k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
+    attr_buf = ctypes.create_string_buffer(size.value)
+    attr_ptr = ctypes.cast(attr_buf, ctypes.c_void_p)
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+    if not (k32.InitializeProcThreadAttributeList(attr_ptr, 1, 0, ctypes.byref(size))
+            and k32.UpdateProcThreadAttribute(attr_ptr, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc,
+                                              ctypes.sizeof(HANDLE), None, None)):
+        k32.ClosePseudoConsole(hpc)
+        k32.CloseHandle(in_write)
+        k32.CloseHandle(out_read)
+        raise _ConPTYUnavailable("UpdateProcThreadAttribute failed")
+
+    siex = STARTUPINFOEXW()
+    siex.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+    siex.lpAttributeList = attr_ptr
+    proc_info = PROCESS_INFORMATION()
+    line = ctypes.create_unicode_buffer(cmd_line_for_jdupes(command, out_path))
+    EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+    created = k32.CreateProcessW(None, ctypes.cast(line, ctypes.c_void_p), None, None, False,
+                                 EXTENDED_STARTUPINFO_PRESENT, None, None,
+                                 ctypes.byref(siex), ctypes.byref(proc_info))
+    if not created:
+        error = ctypes.get_last_error()
+        k32.DeleteProcThreadAttributeList(attr_ptr)
+        k32.ClosePseudoConsole(hpc)
+        k32.CloseHandle(in_write)
+        k32.CloseHandle(out_read)
+        raise _ConPTYUnavailable("CreateProcess failed: %d" % error)
+
+    proc = _ConPTYProcess(proc_info.dwProcessId)
+    if on_started is not None:
+        on_started(proc)
+
+    def wait_then_close_console():
+        k32.WaitForSingleObject(proc_info.hProcess, 0xFFFFFFFF)
+        code = DWORD(0)
+        k32.GetExitCodeProcess(proc_info.hProcess, ctypes.byref(code))
+        proc.returncode = code.value
+        # Closing the pseudo console ends its output, which lets the reader stop.
+        k32.ClosePseudoConsole(hpc)
+
+    waiter = threading.Thread(target=wait_then_close_console, daemon=True)
+    waiter.start()
+    fd = msvcrt.open_osfhandle(out_read.value, os.O_RDONLY)  # the fd owns out_read now
+    try:
+        messages = _read_stderr(fd, progress_cb, strip_ansi=True)
+    finally:
+        os.close(fd)
+        waiter.join()
+        k32.CloseHandle(in_write)
+        k32.CloseHandle(proc_info.hThread)
+        k32.CloseHandle(proc_info.hProcess)
+        k32.DeleteProcThreadAttributeList(attr_ptr)
+    returncode = proc.returncode if proc.returncode is not None else -1
+    return returncode, messages
 
 
 def parse_jdupes_groups(output):
@@ -227,12 +441,89 @@ def move_to_trash(path):
             raise OSError(result.stderr.decode("utf-8", errors="replace").strip() or "gio trash failed")
 
 
-def show_message_dialog(parent, text, secondary="", details="", warning=False):
+def kill_process_tree(proc):
+    """Stop a jdupes run. On Windows this also stops the cmd.exe that started it."""
+    if proc.poll() is not None:
+        return
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, **SUBPROCESS_KW)
+    else:
+        proc.kill()
+
+
+def _freed_bytes(st):
+    """Bytes released when this name stops referring to its data (0 if other links remain)."""
+    if stat.S_ISLNK(st.st_mode) or st.st_nlink != 1:
+        return 0
+    return st.st_size
+
+
+def estimate_saving(paths):
+    total = 0
+    for path in paths:
+        try:
+            total += _freed_bytes(os.lstat(path))
+        except OSError:
+            pass
+    return total
+
+
+def delete_file(path):
+    freed = _freed_bytes(os.lstat(path))
+    os.remove(path)
+    return freed
+
+
+def replace_with_link(path, keep, link_kind):
+    """Replace `path` with a hard or symbolic link to `keep`. Returns the bytes freed.
+
+    The link is created under a temporary name beside `path` and then moved over
+    it, so `path` always holds either the old file or the new link. If anything
+    fails, the temporary link is removed and `path` is left as it was.
+    """
+    before = os.lstat(path)
+    keep_st = os.stat(keep)
+    if (before.st_dev, before.st_ino) == (keep_st.st_dev, keep_st.st_ino):
+        return 0  # already the same file
+    tmp = "%s.jdupes-tmp-%s" % (path, uuid.uuid4().hex)
+    try:
+        if link_kind == LINK_HARD:
+            os.link(keep, tmp)
+        else:
+            os.symlink(os.path.abspath(keep), tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return _freed_bytes(before)
+
+
+def apply_file_action(action, path, keep, link_kind):
+    if action == "link":
+        return replace_with_link(path, keep, link_kind)
+    if action == "delete":
+        return delete_file(path)
+    if action == "trash":
+        move_to_trash(path)
+        return 0  # the space is only freed when the trash is emptied
+    raise ValueError("unknown action: " + action)
+
+
+def show_message_dialog(parent, text, secondary="", details="", warning=False, info=False):
     """Modal message box. Long details (jdupes messages) go in a scrollable area."""
+    if info:
+        message_type = Gtk.MessageType.INFO
+    elif warning:
+        message_type = Gtk.MessageType.WARNING
+    else:
+        message_type = Gtk.MessageType.ERROR
     dialog = Gtk.MessageDialog(
         transient_for=parent,
         flags=0,
-        message_type=Gtk.MessageType.WARNING if warning else Gtk.MessageType.ERROR,
+        message_type=message_type,
         buttons=Gtk.ButtonsType.CLOSE,
         text=text,
     )
@@ -380,6 +671,7 @@ class SecondSection(Gtk.Box):
         self.third_box = third
 
         self.first_box.update_run_btt_callback = self.update_run_button_enable
+        self.third_box.state_changed_callback = self.update_run_button_enable
 
         self._running = False   # True while a jdupes worker thread is active
         self._proc = None       # the jdupes process of the current run
@@ -436,6 +728,10 @@ class SecondSection(Gtk.Box):
         self.progress_bar = Gtk.ProgressBar(show_text=True)
         self.progress_box.pack_start(self.progress_bar, True, True, 0)
         self.progress_bar.show()
+        self.cancel_search_btt = Gtk.Button(label="Cancel")
+        self.cancel_search_btt.connect("clicked", self.cancel_search_clicked)
+        self.progress_box.pack_end(self.cancel_search_btt, False, True, 0)
+        self.cancel_search_btt.show()
         self.progress_box.set_no_show_all(True)  # keep it out of show_all() until a run starts
         self.progress_box.hide()
         self.pack_end(self.progress_box, False, True, 0)
@@ -509,13 +805,15 @@ class SecondSection(Gtk.Box):
 
 
     def run_button_clicked(self, widget):
-        if self._running:
+        if self._running or self.third_box.operation_running:
             return
 
         command = self.generate_command()
         self._running = True
         self._cancelled = False
         self.third_box.show_results(Gtk.TreeStore(bool, str))  # empty the list
+        self.third_box.reset_savings()
+        self.cancel_search_btt.set_sensitive(True)
         self.third_box.update_select_all_enable()
         self.third_box.update_delete_button_enable()
 
@@ -554,13 +852,21 @@ class SecondSection(Gtk.Box):
 
     def _set_jdupes_process(self, proc):
         self._proc = proc
+        if self._cancelled:  # cancelled before the process existed
+            kill_process_tree(proc)
 
 
     def stop_running_jdupes(self):
         self._cancelled = True
-        proc = self._proc
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+        if self._proc is not None:
+            kill_process_tree(self._proc)
+
+
+    def cancel_search_clicked(self, widget):
+        # A search only reads files, so stopping it leaves nothing changed.
+        self.cancel_search_btt.set_sensitive(False)
+        self.progress_bar.set_text("Cancelling...")
+        self.stop_running_jdupes()
 
 
     def _progress_from_worker(self, progress):
@@ -597,7 +903,8 @@ class SecondSection(Gtk.Box):
 
     def _on_jdupes_finished(self, groups, returncode, messages):
         self._proc = None
-        if self._cancelled:  # the run was stopped by closing the window
+        if self._cancelled:  # stopped by the Cancel button or by closing the window
+            self.third_box.fileinfotext.set_label("Search cancelled. No files were changed.")
             self._end_run()
             return False
         self._populate_results(groups)
@@ -673,7 +980,7 @@ class SecondSection(Gtk.Box):
 
     def update_run_button_enable(self):
         has_folders = len(self.first_box.list_store) != 0
-        self.run_btt.set_sensitive(has_folders and not self._running)
+        self.run_btt.set_sensitive(has_folders and not self._running and not self.third_box.operation_running)
         self.cp_cmd_btt.set_sensitive(has_folders)
 
 
@@ -684,6 +991,10 @@ class ThirdSection(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
         self.mainwindow = mainwindow
+        self.operation_running = False   # a delete or link job is in progress
+        self.saved_bytes = 0             # space freed by the operations in this session
+        self._op = None                  # details of the current operation
+        self.state_changed_callback = lambda: None
 
         topbar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         #topbar_box.props.margin_top = 4
@@ -751,7 +1062,38 @@ class ThirdSection(Gtk.Box):
         self.delselected_btt.set_sensitive(False)
         btt_box.pack_end(self.delselected_btt, False, True, 0)
 
+        self.link_btt = Gtk.Button(label="Replace with links")
+        self.link_btt.set_tooltip_text("Replace the ticked copies in each group with links to the unticked copy")
+        self.link_btt.connect("clicked", self.link_selected_clicked)
+        self.link_btt.set_sensitive(False)
+        btt_box.pack_end(self.link_btt, False, True, 0)
+
+        self.link_kind_combo = Gtk.ComboBoxText()
+        self.link_kind_combo.append_text("Hard links")
+        self.link_kind_combo.append_text("Symbolic links")
+        self.link_kind_combo.set_active(0)  # hard links by default
+        self.link_kind_combo.set_tooltip_text("Kind of link used by 'Replace with links'")
+        btt_box.pack_end(self.link_kind_combo, False, True, 0)
+
         self.pack_end(btt_box, False, True, 0)
+
+        # Above the buttons: progress of a delete or link job, and the space saved.
+        self.status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.op_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.op_bar = Gtk.ProgressBar(show_text=True)
+        self.op_box.pack_start(self.op_bar, True, True, 0)
+        self.op_bar.show()
+        self.op_cancel_btt = Gtk.Button(label="Cancel")
+        self.op_cancel_btt.connect("clicked", self.cancel_operation_clicked)
+        self.op_box.pack_end(self.op_cancel_btt, False, True, 0)
+        self.op_cancel_btt.show()
+        self.op_box.set_no_show_all(True)
+        self.op_box.hide()
+        self.status_row.pack_start(self.op_box, True, True, 0)
+        self.savings_label = Gtk.Label()
+        self.status_row.pack_end(self.savings_label, False, True, 0)
+        self._update_savings_label()
+        self.pack_end(self.status_row, False, True, 0)
 
 
     def show_results(self, store):
@@ -957,21 +1299,178 @@ class ThirdSection(Gtk.Box):
         if response == Gtk.ResponseType.CANCEL:
             return
 
-        failed = {}  # path -> reason, for files that could not be removed
-        for file in filenames_to_be_del:
+        kind = "trash" if response == Gtk.ResponseType.OK else "delete"
+        self.start_file_operation(kind, [(kind, path, None) for path in filenames_to_be_del])
+
+
+    def link_kind(self):
+        return LINK_SYMBOLIC if self.link_kind_combo.get_active() == 1 else LINK_HARD
+
+
+    def _set_action_buttons(self, has_selection):
+        enabled = has_selection and not self.operation_running
+        self.delselected_btt.set_sensitive(enabled)
+        self.link_btt.set_sensitive(enabled)
+        self.link_kind_combo.set_sensitive(not self.operation_running)
+
+
+    def _update_savings_label(self):
+        self.savings_label.set_text("Space saved: " + num_bytes_to_human_string(self.saved_bytes).strip())
+
+
+    def reset_savings(self):
+        self.saved_bytes = 0
+        self._update_savings_label()
+
+
+    def link_selected_clicked(self, widget):
+        link_kind = self.link_kind()
+        actions = []
+        skipped_groups = 0
+        for group in self.file_store:
+            copies = [(row[1], row[0]) for row in group.iterchildren()]
+            keep = next((path for path, ticked in copies if not ticked), None)
+            to_link = [path for path, ticked in copies if ticked]
+            if not to_link:
+                continue
+            if keep is None:  # every copy is ticked: keep one, or the group would be lost
+                skipped_groups += 1
+                continue
+            actions += [("link", path, keep) for path in to_link]
+
+        if not actions:
+            show_message_dialog(self.mainwindow, "Nothing to replace",
+                                "Tick the copies to replace in each group. Leave one copy unticked in each group to keep it.",
+                                info=True)
+            return
+
+        notes = []
+        if skipped_groups:
+            notes.append("%d group(s) were left alone because every copy was ticked." % skipped_groups)
+        if link_kind == LINK_HARD:
+            what = "hard links"
+            caution = "Hard links share one copy of the data, so changing a file changes all of its links."
+        else:
+            what = "symbolic links"
+            caution = "Symbolic links break if the kept copy is moved or deleted."
+        estimate = estimate_saving([path for _, path, _ in actions])
+
+        count = len(actions)
+        dialog = Gtk.MessageDialog(transient_for=self.mainwindow, message_type=Gtk.MessageType.QUESTION,
+                                   modal=True,
+                                   text="Replace %d file%s with %s?" % (count, "" if count == 1 else "s", what))
+        dialog.format_secondary_text("\n".join(
+            ["Each ticked copy becomes a link to the unticked copy in its group.",
+             "Estimated space saved: " + num_bytes_to_human_string(estimate).strip() + ".",
+             caution] + notes))
+        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Replace", Gtk.ResponseType.OK)
+        response = dialog.run()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK:
+            return
+
+        self.start_file_operation("link", actions, link_kind=link_kind, notes=notes)
+
+
+    def start_file_operation(self, kind, actions, link_kind=LINK_HARD, notes=()):
+        """Run delete, trash or link actions in a worker thread, with progress and Cancel.
+
+        Each action is applied atomically, and cancelling only stops before the next one,
+        so every file is either left alone or completely changed.
+        """
+        self._op = {"kind": kind, "total": len(actions), "link_kind": link_kind,
+                    "notes": list(notes), "cancel": threading.Event()}
+        self.operation_running = True
+        self.op_bar.set_fraction(0.0)
+        self.op_bar.set_text("Starting...")
+        self.op_box.show()
+        self._set_action_buttons(False)
+        self.state_changed_callback()
+        worker = threading.Thread(target=self._file_op_worker,
+                                  args=(actions, self._op["cancel"], link_kind), daemon=True)
+        worker.start()
+
+
+    def _file_op_worker(self, actions, cancel, link_kind):
+        done = {}      # path -> bytes freed
+        failed = {}    # path -> error text
+        processed = 0
+        for action, path, keep in actions:
+            if cancel.is_set():
+                break
             try:
-                if response == Gtk.ResponseType.OK:
-                    print("trash " + file)
-                    move_to_trash(file)
-
-                elif response == Gtk.ResponseType.YES:
-                    print("rm " + file)
-                    os.remove(file)
+                done[path] = apply_file_action(action, path, keep, link_kind)
             except Exception as exc:
-                failed[file] = str(exc)
-                
+                failed[path] = str(exc)
+            processed += 1
+            if processed % 25 == 0:
+                GLib.idle_add(self._op_progress, processed)
+        GLib.idle_add(self._on_file_op_finished, done, failed, processed)
 
-        #now remove entries from file storage
+
+    def _op_progress(self, processed):
+        total = self._op["total"]
+        self.op_bar.set_fraction(processed / total if total else 1.0)
+        self.op_bar.set_text("Working: %d of %d files" % (processed, total))
+        return False
+
+
+    def cancel_operation_clicked(self, widget):
+        self.cancel_file_operation()
+        if self._op is not None:
+            self.op_bar.set_text("Cancelling after the current file...")
+
+
+    def cancel_file_operation(self):
+        if self._op is not None:
+            self._op["cancel"].set()
+
+
+    def _on_file_op_finished(self, done, failed, processed):
+        op = self._op
+        self._op = None
+        self.operation_running = False
+        self.op_box.hide()
+        freed = sum(done.values())
+        self.saved_bytes += freed
+        self._update_savings_label()
+        self._remove_rows(set(done), failed)
+        self.recalculate_duped_files_stats()
+        self.update_delete_button_enable()
+        self.update_select_all_enable()
+        self.update_select_all_status()
+        self.state_changed_callback()
+        self._show_op_summary(op, done, failed, processed, freed)
+        return False
+
+
+    def _show_op_summary(self, op, done, failed, processed, freed):
+        count = len(done)
+        plural = "" if count == 1 else "s"
+        if op["kind"] == "link":
+            with_what = "symbolic links" if op["link_kind"] == LINK_SYMBOLIC else "hard links"
+            title = "Replaced %d file%s with %s" % (count, plural, with_what)
+            lines = ["Space saved: " + num_bytes_to_human_string(freed).strip()]
+        elif op["kind"] == "delete":
+            title = "Deleted %d file%s" % (count, plural)
+            lines = ["Space saved: " + num_bytes_to_human_string(freed).strip()]
+        else:
+            title = "Moved %d file%s to the trash" % (count, plural)
+            lines = ["Space is freed when the trash is emptied."]
+        lines += op["notes"]
+        cancelled = processed < op["total"]
+        if cancelled:
+            lines.append("Cancelled after %d of %d files. The rest were not changed." % (processed, op["total"]))
+        details = "\n".join(path + ": " + why for path, why in failed.items())[:20000]
+        warning = bool(failed) or cancelled or bool(op["notes"])
+        show_message_dialog(self.mainwindow, title, "\n".join(lines), details,
+                            warning=warning, info=not warning)
+
+
+    def _remove_rows(self, removed, failed):
+        """Drop the rows for files that were removed or replaced. A group with at most one
+        copy left is dropped too, unless a file in it could not be changed."""
+        model = self.file_store
         iter = model.get_iter_first()
 
         while iter != None:
@@ -979,38 +1478,28 @@ class ThirdSection(Gtk.Box):
             child_iter = model.iter_children(iter) #get first child
 
             num_of_remaining_childs = 0
-            keep_group = False  # a file in this group could not be removed
+            keep_group = False  # a file in this group could not be changed
 
             while child_iter != None:
                 next_child_iter = model.iter_next(child_iter)
+                path = model[child_iter][1]
 
-                if model[child_iter][0] == True and model[child_iter][1] not in failed:
+                if path in removed:
                     model.remove(child_iter)
                 else:
-                    if model[child_iter][1] in failed:
+                    if path in failed:
                         keep_group = True
                     num_of_remaining_childs += 1
 
                 child_iter = next_child_iter
-            
-            if num_of_remaining_childs <= 1 and not keep_group: #no remaining duplicates, remove last child (if present) and parent
+
+            if num_of_remaining_childs <= 1 and not keep_group:
                 child_iter = model.iter_children(iter)
                 if child_iter is not None:
-                    model.remove(child_iter) #remove child if present
-                model.remove(iter) #remove parent
-            
+                    model.remove(child_iter)
+                model.remove(iter)
+
             iter = next_iter
-
-        self.recalculate_duped_files_stats() 
-        self.update_delete_button_enable() 
-        self.update_select_all_enable() 
-        self.update_select_all_status()
-
-
-        if failed:
-            details = "\n".join(path + ": " + why for path, why in failed.items())
-            show_message_dialog(self.mainwindow, "Some files could not be deleted",
-                                "They are still listed in the results.", details[:20000])
 
 
     def recalculate_duped_files_stats(self):
@@ -1063,7 +1552,7 @@ class ThirdSection(Gtk.Box):
                 break
             iter = model.iter_next(iter)
 
-        self.delselected_btt.set_sensitive(atleast_one_checked)
+        self._set_action_buttons(atleast_one_checked)
 
 
     def update_select_all_enable(self):
@@ -1154,6 +1643,7 @@ class GfdupesWindow(Gtk.Window):
     def on_destroy(self, widget):
         # Don't leave a jdupes run going after the window has closed.
         self.second_box.stop_running_jdupes()
+        self.second_box.third_box.cancel_file_operation()
         Gtk.main_quit()
 
     
