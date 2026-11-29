@@ -56,6 +56,10 @@ def main():
         command = ["jdupes", "-S", "--order=name", a, b]
 
         check(app.IS_WINDOWS == (sys.platform == "win32"), "platform detected as %s" % sys.platform)
+        import shutil as _which_shutil
+        print("jdupes resolves to:", _which_shutil.which("jdupes"), flush=True)
+        if app.IS_WINDOWS:
+            print("cmd line:", app.cmd_line_for_jdupes(command, os.path.join(root, "x.out")), flush=True)
 
         if app.IS_WINDOWS:
             # Exercise the pseudo console directly so a failure reports its reason.
@@ -86,21 +90,24 @@ def main():
         check(returncode != 0 and len(messages) > 0,
               "a missing folder is reported as an error (status %d)" % returncode)
 
-        # Link primitives on this file system.
-        group = groups[0]
-        keep, dup = group[1], group[2]
-        size = os.path.getsize(dup)
-        freed = app.replace_with_link(dup, keep, app.LINK_HARD)
-        check(os.stat(dup).st_ino == os.stat(keep).st_ino and freed == size,
-              "hard link replaces a copy and frees %d bytes" % freed)
+        # Link primitives on this file system. They need two duplicate groups.
+        if len(groups) < 2:
+            check(False, "link checks skipped: %d duplicate group(s) found, need 2" % len(groups))
+        else:
+            group = groups[0]
+            keep, dup = group[1], group[2]
+            size = os.path.getsize(dup)
+            freed = app.replace_with_link(dup, keep, app.LINK_HARD)
+            check(os.stat(dup).st_ino == os.stat(keep).st_ino and freed == size,
+                  "hard link replaces a copy and frees %d bytes" % freed)
 
-        keep, dup = groups[1][1], groups[1][2]
-        try:
-            freed = app.replace_with_link(dup, keep, app.LINK_SYMBOLIC)
-            check(os.path.islink(dup) and freed == os.path.getsize(keep),
-                  "symbolic link replaces a copy (needs no special privilege on this runner)")
-        except OSError as exc:
-            check(False, "symbolic link can be created: %s" % exc)
+            keep, dup = groups[1][1], groups[1][2]
+            try:
+                freed = app.replace_with_link(dup, keep, app.LINK_SYMBOLIC)
+                check(os.path.islink(dup) and freed == os.path.getsize(keep),
+                      "symbolic link replaces a copy (needs no special privilege on this runner)")
+            except OSError as exc:
+                check(False, "symbolic link can be created: %s" % exc)
 
         if app.IS_WINDOWS:  # the Windows build bundles send2trash for "Move to trash"
             check(importlib.util.find_spec("send2trash") is not None, "send2trash is bundled")
