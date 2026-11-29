@@ -29,7 +29,7 @@ pacman -S --needed --noconfirm \
     zip
 
 # send2trash is not in the pacman repositories the runner resolves, so it is
-# installed with pip into the MinGW Python; it is then copied with the Lib tree.
+# installed with pip into the MinGW Python; it is then copied with the stdlib.
 python -m pip install --no-cache-dir --disable-pip-version-check --break-system-packages send2trash
 
 rm -rf "$OUT"
@@ -59,8 +59,10 @@ gcc -O2 -static -municode "$JDUPES_SRC"/*.o "$OUT/src/libjodycode/libjodycode.a"
 
 # 2. Python and the GTK runtime.
 cp "$MINGW/bin/python.exe" "$MINGW/bin/pythonw.exe" "$STAGE/"
-cp -r "$MINGW/lib/$PY_DIR" "$STAGE/Lib"
+# MinGW Python finds its standard library at lib/pythonX.Y next to python.exe, so
+# the stdlib (and site-packages, where pip put send2trash and gi) go there.
 mkdir -p "$STAGE/lib"
+cp -r "$MINGW/lib/$PY_DIR" "$STAGE/lib/"
 cp -r "$MINGW/lib/girepository-1.0" "$STAGE/lib/"
 cp -r "$MINGW/lib/gdk-pixbuf-2.0" "$STAGE/lib/"
 cp "$MINGW/bin/gdk-pixbuf-query-loaders.exe" "$STAGE/"
@@ -75,14 +77,14 @@ W_STAGE=$(cygpath -w "$STAGE")
 W_MINGW=$(cygpath -w "$MINGW")
 python "$HERE/collect_dlls.py" --search "$W_MINGW\\bin" --target "$W_STAGE" --objdump objdump \
     "$W_STAGE\\python.exe" "$W_STAGE\\gdk-pixbuf-query-loaders.exe" \
-    "$W_STAGE\\Lib\\site-packages\\gi\\*.pyd" \
+    "$W_STAGE\\lib\\$PY_DIR\\site-packages\\gi\\*.pyd" \
     "$W_STAGE\\lib\\gdk-pixbuf-2.0\\2.10.0\\loaders\\*.dll" \
     "$W_MINGW\\bin\\libgtk-3-0.dll" "$W_MINGW\\bin\\libgdk-3-0.dll"
 
 # 3. The application: launcher plus the app script, unchanged.
 cp "$HERE/jdupes-gui.pyw" "$ROOT/jdupes-gui" "$STAGE/"
 # Drop test and development folders that are not needed at run time.
-rm -rf "$STAGE/Lib/test" "$STAGE/Lib/idlelib" "$STAGE/Lib/ensurepip"
+rm -rf "$STAGE/lib/$PY_DIR/test" "$STAGE/lib/$PY_DIR/idlelib" "$STAGE/lib/$PY_DIR/ensurepip"
 
 # 4. Installer and portable archive.
 makensis -DSTAGE="$(cygpath -w "$STAGE")" -DVERSION="$APP_VERSION" \

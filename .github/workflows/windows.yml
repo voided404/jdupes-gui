@@ -40,7 +40,7 @@ jobs:
         run: |
           # The installed app puts its own folder on PATH (launcher); do the same here
           # so the smoke test runs the jdupes.exe that is shipped.
-          export PATH="$(cygpath -u "$PWD/dist/windows/jdupes-gui"):$PATH"
+          export PATH="$PATH:$(cygpath -u "$PWD/dist/windows/jdupes-gui")"
           python packaging/windows/smoke_test.py jdupes-gui
 
       - name: Check the bundled runtime imports GTK
