@@ -19,14 +19,18 @@ PY_DIR=$(python -c 'import sys; print("python%d.%d" % sys.version_info[:2])')
 
 pacman -S --needed --noconfirm \
     mingw-w64-x86_64-python \
+    mingw-w64-x86_64-python-pip \
     mingw-w64-x86_64-python-gobject \
     mingw-w64-x86_64-gtk3 \
-    mingw-w64-x86_64-python-send2trash \
     mingw-w64-x86_64-gcc \
     make \
     mingw-w64-x86_64-make \
     mingw-w64-x86_64-nsis \
     zip
+
+# send2trash is not in the pacman repositories the runner resolves, so it is
+# installed with pip into the MinGW Python; it is then copied with the Lib tree.
+python -m pip install --no-cache-dir --disable-pip-version-check send2trash
 
 rm -rf "$OUT"
 mkdir -p "$OUT/src" "$STAGE"
