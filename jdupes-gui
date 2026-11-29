@@ -396,6 +396,10 @@ def _run_in_conpty(command, out_path, progress_cb, on_started):
 
     siex = STARTUPINFOEXW()
     siex.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+    # STARTF_USESTDHANDLES with all three handles left NULL: the child's stdin, stdout
+    # and stderr then come from the pseudo console. Without this flag CreateProcess
+    # copies the parent's own std handles, so the child gets the parent's pipes.
+    siex.StartupInfo.dwFlags = 0x00000100
     siex.lpAttributeList = attr_ptr
     proc_info = PROCESS_INFORMATION()
     line = ctypes.create_unicode_buffer(cmd_line_for_jdupes(command, out_path))
