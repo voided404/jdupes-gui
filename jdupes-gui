@@ -242,20 +242,20 @@ class _ConPTYProcess:
 
 
 def cmd_line_for_jdupes(command, out_path):
-    """Command line for cmd.exe: jdupes writes its results to out_path, and its
-    stderr (which carries the progress) stays on the console.
+    """Command line for the pseudo console: a console Python runs jdupes-run.py,
+    which sends jdupes's stdout to out_path and leaves its stderr on the console.
 
-    Going through cmd.exe is what lets stdout go to a file while stderr stays a
-    console. Note: cmd.exe expands %NAME% in the arguments, so a file name that
-    contains such a pattern will not be found.
+    This replaces cmd.exe. cmd.exe could not do this reliably: its command line
+    parsing caught switches inside paths, and %NAME% expansion broke file names.
     """
-    # SystemRoot can come from MSYS2 with forward slashes, giving "C:/Windows/...".
-    # cmd.exe then reads the "/c" inside "/cmd.exe" as its command switch and runs
-    # md instead of the command. Force backslashes so no "/" can appear in the path.
-    system_root = os.environ.get("SystemRoot", r"C:\Windows").replace("/", "\\")
-    cmd_exe = system_root + "\\System32\\cmd.exe"
-    inner = subprocess.list2cmdline(command) + ' 1>"' + out_path + '"'
-    return '"%s" /d /s /c "%s"' % (cmd_exe, inner)
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    helper = os.path.join(app_dir, "jdupes-run.py")
+    # The app may run under pythonw.exe, which has no console. The helper needs a
+    # console Python, so use python.exe from the same folder.
+    python = sys.executable
+    if python.lower().endswith("pythonw.exe"):
+        python = python[:-len("pythonw.exe")] + "python.exe"
+    return subprocess.list2cmdline([python, helper, out_path] + list(command))
 
 
 def _run_in_conpty(command, out_path, progress_cb, on_started):

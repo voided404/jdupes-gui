@@ -82,7 +82,7 @@ python "$HERE/collect_dlls.py" --search "$W_MINGW\\bin" --target "$W_STAGE" --ob
     "$W_MINGW\\bin\\libgtk-3-0.dll" "$W_MINGW\\bin\\libgdk-3-0.dll"
 
 # 3. The application: launcher plus the app script, unchanged.
-cp "$HERE/jdupes-gui.pyw" "$ROOT/jdupes-gui" "$STAGE/"
+cp "$HERE/jdupes-gui.pyw" "$ROOT/jdupes-gui" "$ROOT/jdupes-run.py" "$STAGE/"
 # Drop test and development folders that are not needed at run time.
 rm -rf "$STAGE/lib/$PY_DIR/test" "$STAGE/lib/$PY_DIR/idlelib" "$STAGE/lib/$PY_DIR/ensurepip"
 
