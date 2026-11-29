@@ -62,6 +62,22 @@ def main():
             print("cmd line:", app.cmd_line_for_jdupes(command, os.path.join(root, "x.out")), flush=True)
 
         if app.IS_WINDOWS:
+            # TEMPORARY diagnostic: dump the raw bytes the pseudo console sends.
+            def dump_read_stderr(read_fd, progress_cb, strip_ansi=False):
+                data = b""
+                while True:
+                    try:
+                        chunk = os.read(read_fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+                print("RAW %d bytes: %r" % (len(data), data[:1500]), flush=True)
+                return []
+            app._read_stderr = dump_read_stderr
+
+        if app.IS_WINDOWS:
             # Exercise the pseudo console directly so a failure reports its reason.
             fd, out_path = tempfile.mkstemp(suffix=".out")
             os.close(fd)
