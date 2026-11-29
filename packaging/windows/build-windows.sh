@@ -30,7 +30,7 @@ pacman -S --needed --noconfirm \
 
 # send2trash is not in the pacman repositories the runner resolves, so it is
 # installed with pip into the MinGW Python; it is then copied with the Lib tree.
-python -m pip install --no-cache-dir --disable-pip-version-check send2trash
+python -m pip install --no-cache-dir --disable-pip-version-check --break-system-packages send2trash
 
 rm -rf "$OUT"
 mkdir -p "$OUT/src" "$STAGE"
@@ -42,7 +42,9 @@ curl -fL -o "$OUT/src/jdupes.tar.gz" \
     "http://archive.ubuntu.com/ubuntu/pool/universe/j/jdupes/jdupes_$JDUPES_VERSION.orig.tar.gz"
 curl -fL -o "$OUT/src/libjodycode.tar.gz" \
     "http://archive.ubuntu.com/ubuntu/pool/universe/libj/libjodycode/libjodycode_3.1.orig.tar.gz"
-tar -xzf "$OUT/src/jdupes.tar.gz" -C "$OUT/src"
+# The upstream tarball has symlinks in its testdir; Windows cannot create them
+# without extra privileges, and they are not needed to build.
+tar -xzf "$OUT/src/jdupes.tar.gz" -C "$OUT/src" --exclude='*/testdir*'
 JDUPES_SRC="$OUT/src/jdupes-$JDUPES_VERSION"
 # jdupes looks for libjodycode in ../libjodycode, next to its own directory.
 mkdir -p "$OUT/src/libjodycode"
