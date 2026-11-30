@@ -14,7 +14,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write  # to create the release and its tag
 
 jobs:
   build:
@@ -78,3 +78,21 @@ jobs:
             dist/windows/jdupes-gui-setup-${{ inputs.version }}.exe
             dist/windows/jdupes-gui-portable-${{ inputs.version }}.zip
           if-no-files-found: error
+
+      - name: Publish a GitHub release (pre-release for versions with a -suffix)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$tag" \
+            --target "$GITHUB_SHA" \
+            --title "jdupes-gui $VERSION" \
+            --notes "Windows build of jdupes-gui $VERSION: the installer and the portable zip." \
+            "${flags[@]}" \
+            "dist/windows/jdupes-gui-setup-$VERSION.exe" \
+            "dist/windows/jdupes-gui-portable-$VERSION.zip"
