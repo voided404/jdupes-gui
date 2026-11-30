@@ -73,6 +73,9 @@ cp -r "$MINGW/lib/gdk-pixbuf-2.0" "$STAGE/lib/"
 cp "$MINGW/bin/gdk-pixbuf-query-loaders.exe" "$STAGE/"
 mkdir -p "$STAGE/share/glib-2.0" "$STAGE/share/icons"
 cp -r "$MINGW/share/glib-2.0/schemas" "$STAGE/share/glib-2.0/"
+# GTK's file chooser (Add Folder) needs its GSettings schemas compiled; without
+# gschemas.compiled, GLib aborts when the dialog opens.
+glib-compile-schemas "$STAGE/share/glib-2.0/schemas"
 cp -r "$MINGW/share/icons/Adwaita" "$MINGW/share/icons/hicolor" "$STAGE/share/icons/"
 
 # Every DLL those files need, found by walking their import tables. This runs

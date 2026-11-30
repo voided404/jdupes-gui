@@ -12,6 +12,11 @@ on:
         required: true
         default: "1.0.0-beta.1"
         type: string
+      publish:
+        description: "Publish a GitHub pre-release for this version (leave off for test builds)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write  # to create the release and its tag
@@ -70,6 +75,29 @@ jobs:
           dist/windows/jdupes-gui/python.exe -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version())"
           dist/windows/jdupes-gui/jdupes.exe -v
 
+      - name: Launch the installed app as the shortcut does and check it opens a window
+        shell: pwsh
+        run: |
+          $folder = (Resolve-Path "dist\windows\jdupes-gui").Path
+          $log = Join-Path $env:LOCALAPPDATA "jdupes-gui\launch.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $proc = Start-Process -FilePath (Join-Path $folder "pythonw.exe") `
+            -ArgumentList ('"' + (Join-Path $folder "jdupes-gui.pyw") + '"') `
+            -WorkingDirectory $folder -PassThru
+          Start-Sleep -Seconds 25
+          $proc.Refresh()
+          $shown = $false
+          if (-not $proc.HasExited) {
+            $shown = ($proc.MainWindowHandle -ne 0)
+            Stop-Process -Id $proc.Id -Force
+          }
+          if (Test-Path $log) { Get-Content $log }
+          if (-not $shown) {
+            Write-Error "the installed app did not open a window (exited: $($proc.HasExited))"
+            exit 1
+          }
+          Write-Output "PASS the installed app opened a window"
+
       - name: Upload release build
         uses: actions/upload-artifact@v4
         with:
@@ -80,6 +108,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish a GitHub release (pre-release for versions with a -suffix)
+        if: ${{ inputs.publish }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
