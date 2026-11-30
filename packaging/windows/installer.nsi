@@ -34,6 +34,7 @@ Section "Install"
   CreateDirectory "$SMPROGRAMS\${APPNAME}"
   ; Start the app with pythonw.exe so no console window opens.
   CreateShortCut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\pythonw.exe" '"$INSTDIR\jdupes-gui.pyw"' "$INSTDIR\python.exe" 0
+  CreateShortCut "$SMPROGRAMS\${APPNAME}\Auto-dedupe manager.lnk" "$INSTDIR\pythonw.exe" '"$INSTDIR\jdupes-gui.pyw" autodedupe-manager' "$INSTDIR\python.exe" 0
   CreateShortCut "$SMPROGRAMS\${APPNAME}\Uninstall ${APPNAME}.lnk" "$INSTDIR\uninstall.exe"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -46,7 +47,11 @@ SectionEnd
 
 Section "Uninstall"
   Delete "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk"
+  Delete "$SMPROGRAMS\${APPNAME}\Auto-dedupe manager.lnk"
   Delete "$SMPROGRAMS\${APPNAME}\Uninstall ${APPNAME}.lnk"
+  ; auto-dedupe's start-at-login entries for the user running the uninstaller
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "autodedupe-watcher"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "autodedupe-tray"
   RMDir "$SMPROGRAMS\${APPNAME}"
   RMDir /r "$INSTDIR"
   DeleteRegKey HKLM "${UNINST_KEY}"

@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Auto-dedupe tray icon: shows the watcher's state and opens the manager.
+
+Uses an AppIndicator (Ayatana or the older libappindicator) where one is installed,
+which GNOME (with the AppIndicator extension), KDE, XFCE and most other Linux desktops
+show. Otherwise it uses Gtk.StatusIcon, which is also what Windows gets.
+"""
+import os
+import sys
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import autodedupe_core as core  # noqa: E402
+import autodedupe_service as service  # noqa: E402
+
+REFRESH_MS = 3000
+ICONS = {"idle": "drive-harddisk", "busy": "view-refresh", "problem": "dialog-warning",
+         "paused": "media-playback-pause", "stopped": "dialog-warning"}
+
+
+def load_indicator():
+    """The AppIndicator module, or None."""
+    if os.environ.get("AUTODEDUPE_TRAY_BACKEND") == "statusicon" or core.IS_WINDOWS:
+        return None
+    for name in ("AyatanaAppIndicator3", "AppIndicator3"):
+        try:
+            gi.require_version(name, "0.1")
+            return __import__("gi.repository", fromlist=[name]).__dict__[name]
+        except (ValueError, ImportError, KeyError):
+            continue
+    return None
+
+
+class Tray:
+    def __init__(self, indicator_module=None, launcher=None):
+        self.launcher = launcher or core.spawn_detached
+        self.manager_proc = None
+        self.state = None
+        self.tooltip = ""
+
+        self.menu = Gtk.Menu()
+        self.status_item = Gtk.MenuItem(label="Auto-dedupe")
+        self.status_item.set_sensitive(False)
+        self.open_item = Gtk.MenuItem(label="Open manager")
+        self.run_item = Gtk.MenuItem(label="Dedupe all now")
+        self.pause_item = Gtk.CheckMenuItem(label="Pause watching")
+        self.quit_item = Gtk.MenuItem(label="Quit tray icon")
+        self.open_item.connect("activate", lambda *_: self.open_manager())
+        self.run_item.connect("activate", lambda *_: self.run_all())
+        self._pause_handler = self.pause_item.connect("toggled", self.on_pause)
+        self.quit_item.connect("activate", lambda *_: Gtk.main_quit())
+        for item in (self.status_item, Gtk.SeparatorMenuItem(), self.open_item, self.run_item,
+                     self.pause_item, Gtk.SeparatorMenuItem(), self.quit_item):
+            self.menu.append(item)
+        self.menu.show_all()
+
+        self.indicator = None
+        self.status_icon = None
+        if indicator_module is not None:
+            ind = indicator_module.Indicator.new("autodedupe", ICONS["idle"],
+                                                 indicator_module.IndicatorCategory.APPLICATION_STATUS)
+            ind.set_status(indicator_module.IndicatorStatus.ACTIVE)
+            ind.set_menu(self.menu)
+            ind.set_secondary_activate_target(self.open_item)   # middle-click opens the manager
+            ind.set_title("Auto-dedupe")
+            self.indicator = ind
+        else:
+            icon = Gtk.StatusIcon.new_from_icon_name(ICONS["idle"])
+            icon.set_title("Auto-dedupe")
+            icon.connect("activate", lambda *_: self.open_manager())
+            icon.connect("popup-menu", self.on_popup)
+            icon.set_visible(True)
+            self.status_icon = icon
+        self.refresh()
+
+    def on_popup(self, icon, button, when):
+        # popup_at_pointer also works on Windows, where positioning by the icon does not
+        self.menu.popup_at_pointer(None)
+
+    def refresh(self):
+        cfg = core.load_config()
+        statuses = core.all_statuses(core.discover_targets(cfg))
+        state, tip = core.overall_state(statuses, core.watcher_info(), cfg["paused"])
+        self.state, self.tooltip = state, tip
+        if self.indicator is not None:
+            self.indicator.set_icon_full(ICONS[state], tip)
+        else:
+            self.status_icon.set_from_icon_name(ICONS[state])
+            self.status_icon.set_tooltip_text(tip)
+        # AppIndicators have no tooltip, so the first menu line carries the same text
+        self.status_item.set_label(tip.replace("Auto-dedupe: ", "", 1))
+        self.pause_item.handler_block(self._pause_handler)
+        self.pause_item.set_active(cfg["paused"])
+        self.pause_item.handler_unblock(self._pause_handler)
+        return True
+
+    def open_manager(self):
+        # On Linux the manager is a single-instance Gtk.Application, so starting it again
+        # brings its window forward. Elsewhere, don't start a second one.
+        if (self.manager_proc is not None and self.manager_proc.poll() is None
+                and not sys.platform.startswith("linux")):
+            return
+        self.manager_proc = self.launcher(service.launch_command(service.MANAGER))
+
+    def run_all(self):
+        if core.watcher_info()["running"]:
+            core.request_run("all")
+        else:
+            self.launcher(service.launch_command(service.WATCHER) + ["--run-all"])
+        self.refresh()
+
+    def on_pause(self, item):
+        core.set_paused(item.get_active())
+        self.refresh()
+
+
+def main():
+    tray = Tray(load_indicator())
+    GLib.timeout_add(REFRESH_MS, tray.refresh)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

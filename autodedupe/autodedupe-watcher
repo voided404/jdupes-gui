@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Auto-dedupe watcher: replaces duplicate files with hard links once writes stop.
+
+Runs in the background (started at login by the manager's "Install" button). Every
+few seconds it finds the targets (folders in the config, drives with a .autodedupe
+marker), takes a cheap snapshot of each, and when a target's snapshot has stayed the
+same for its quiet period after a change, runs jdupes -L on it. A target seen for the
+first time is deduped once, after its quiet period.
+
+usage:
+    autodedupe-watcher             watch until stopped
+    autodedupe-watcher --once PATH dedupe one registered target now (by path), then exit
+    autodedupe-watcher --run-all   dedupe every target now, then exit
+"""
+import os
+import signal
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import autodedupe_core as core  # noqa: E402
+
+POLL_SECONDS = 2.0          # how often config, requests and mounts are looked at
+MIN_SCAN_SECONDS = 5.0      # a target's tree is walked at most this often...
+SCAN_CPU_SHARE = 0.1        # ...and walking may use at most this share of the time
+
+
+class TargetState:
+    def __init__(self):
+        self.last_sig = None       # snapshot signature last seen
+        self.changed_at = None     # when it last changed
+        self.done_sig = None       # signature right after our last run
+        self.next_scan = 0.0
+        self.scan_cost = 0.0
+
+
+class Watcher:
+    def __init__(self, poll=POLL_SECONDS, min_scan=MIN_SCAN_SECONDS, clock=time.monotonic):
+        self.poll = poll
+        self.min_scan = min_scan
+        self.clock = clock
+        self.states = {}
+        self.stopping = False
+        self._written = {}
+
+    def set_state(self, t, state, detail="", **extra):
+        """Write a target's state, but only when it changed (the watcher polls often)."""
+        key = (state, detail)
+        if self._written.get(t["id"]) == key and not extra:
+            return
+        self._written[t["id"]] = key
+        core.write_status(t["id"], name=t["name"], path=t["path"], kind=t["kind"],
+                          state=state, detail=detail, **extra)
+
+    def heartbeat(self, paused):
+        try:
+            core.write_json(core.watcher_status_path(),
+                            {"pid": os.getpid(), "heartbeat": time.time(), "paused": paused})
+        except OSError:
+            pass
+
+    def run_target(self, t):
+        self.set_state(t, "deduping")
+        result = core.dedupe(t)
+        core.record_result(t, result)
+        self._written.pop(t["id"], None)
+        st = self.states.setdefault(t["id"], TargetState())
+        snap = result.get("snapshot")
+        if snap:
+            st.done_sig = st.last_sig = snap["sig"]
+        else:
+            # refused or failed before reading the tree: don't retry until it changes
+            st.done_sig = st.last_sig
+        st.changed_at = None
+        return result
+
+    def step(self):
+        """One pass over every target. Returns the targets looked at."""
+        cfg = core.load_config()
+        requests = core.take_requests()
+        self.heartbeat(cfg["paused"])
+        targets = core.discover_targets(cfg)
+        now = self.clock()
+        for t in targets:
+            if self.stopping:
+                break
+            tid = t["id"]
+            st = self.states.setdefault(tid, TargetState())
+            requested = "all" in requests or tid in requests
+            if not t["mounted"]:
+                self.set_state(t, "not mounted", detail="")
+                self.states.pop(tid, None)
+                continue
+            if requested:
+                self.run_target(t)
+                continue
+            if not t["enabled"]:
+                self.set_state(t, "off", detail="")
+                continue
+            if cfg["paused"]:
+                self.set_state(t, "paused", detail="")
+                continue
+            if now < st.next_scan:
+                continue
+            began = time.monotonic()
+            try:
+                snap = core.snapshot(t["path"], core.excluded_rel(t))
+            except core.TreeRefused as exc:
+                self.set_state(t, "refused", detail=str(exc), last_error=str(exc))
+                st.next_scan = now + max(self.min_scan, 30)
+                continue
+            except OSError as exc:
+                self.set_state(t, "error", detail="Could not read it: %s" % (exc.strerror or exc))
+                st.next_scan = now + self.min_scan
+                continue
+            cost = time.monotonic() - began
+            st.next_scan = now + max(self.min_scan, cost / SCAN_CPU_SHARE)
+            sig = snap["sig"]
+            if sig == st.done_sig:
+                prev = core.read_status(tid).get("state")
+                if prev in (None, "waiting", "deduping", "paused", "off", "not mounted"):
+                    self.set_state(t, "watching")
+                continue
+            if sig != st.last_sig or st.changed_at is None:
+                st.last_sig = sig
+                st.changed_at = now
+                self.set_state(t, "waiting",
+                                  detail="Waiting for writes to stop for %d s" % t["quiet_seconds"])
+                continue
+            if now - st.changed_at >= t["quiet_seconds"]:
+                self.run_target(t)
+        return targets
+
+    def loop(self):
+        core.log("watcher started (pid %d)" % os.getpid())
+        while not self.stopping:
+            try:
+                self.step()
+            except Exception as exc:   # keep watching whatever happens
+                core.log("watcher error: %r" % (exc,))
+            end = time.monotonic() + self.poll
+            while not self.stopping and time.monotonic() < end:
+                time.sleep(min(0.5, self.poll))
+        core.log("watcher stopped")
+
+
+def find_target(path):
+    real = os.path.realpath(path)
+    for t in core.discover_targets():
+        if t["mounted"] and os.path.realpath(t["path"]) == real:
+            return t
+    return None
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "--once":
+        t = find_target(argv[1])
+        if t is None:
+            print("not a registered auto-dedupe target: %s" % argv[1], file=sys.stderr)
+            return 2
+        result = Watcher().run_target(t)
+        print(result.get("message") or "%d files linked, %s saved" % (
+            result.get("files_linked", 0), core.human_size(result.get("bytes_saved", 0))))
+        return 0 if result.get("ok") else 1
+    if argv and argv[0] == "--run-all":
+        w = Watcher()
+        code = 0
+        for t in core.discover_targets():
+            if t["mounted"]:
+                r = w.run_target(t)
+                code = code or (0 if r.get("ok") else 1)
+        return code
+    if argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    w = Watcher()
+
+    def stop(*_):
+        w.stopping = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    w.loop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

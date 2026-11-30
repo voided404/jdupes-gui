@@ -34,6 +34,9 @@ Each link is created under a temporary name and then moved over the copy, so a f
 
 After each operation a summary shows how much space was saved, and the bottom bar keeps a running total for the current search. Space is only freed when a file was its last name, so a copy that already has another name frees nothing. Moving a file to the trash frees nothing until the trash is emptied.
 
+## Auto-dedupe
+A separate program, `autodedupe/autodedupe-manager`, sets up USB sticks or folders that dedupe themselves. Once files stop being written, duplicates are replaced with hard links to one copy. A background watcher does the work, and a tray icon shows its state. Network shares and cloud-sync folders such as OneDrive and Google Drive are refused. See [autodedupe/README.md](autodedupe/README.md).
+
 ## Known issues
 File names that are not valid UTF-8 cannot be shown, so a search that finds one stops with an error message.
 

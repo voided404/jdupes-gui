@@ -91,6 +91,10 @@ python "$HERE/collect_dlls.py" --search "$W_MINGW\\bin" --target "$W_STAGE" --ob
 
 # 3. The application: launcher plus the app script, unchanged.
 cp "$HERE/jdupes-gui.pyw" "$ROOT/jdupes-gui" "$ROOT/jdupes-run.py" "$STAGE/"
+# Auto-dedupe (manager, tray icon, watcher), started through the same launcher.
+cp "$ROOT/autodedupe/autodedupe-manager" "$ROOT/autodedupe/autodedupe-tray" \
+   "$ROOT/autodedupe/autodedupe-watcher" "$ROOT/autodedupe/autodedupe_core.py" \
+   "$ROOT/autodedupe/autodedupe_service.py" "$STAGE/"
 # Drop test and development folders that are not needed at run time.
 rm -rf "$STAGE/lib/$PY_DIR/test" "$STAGE/lib/$PY_DIR/idlelib" "$STAGE/lib/$PY_DIR/ensurepip"
 
