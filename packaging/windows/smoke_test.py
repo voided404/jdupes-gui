@@ -69,22 +69,11 @@ def main():
             try:
                 app._run_in_conpty(command, out_path, console_events.append, None)
                 check(True, "pseudo console could be created and jdupes ran in it")
-                # Informational: jdupes's output has not reached the pseudo console yet.
-                print("INFO pseudo console progress updates: %d" % len(console_events), flush=True)
+                check(len(console_events) > 0,
+                      "jdupes progress read through the pseudo console (%d updates)" % len(console_events))
             except app._ConPTYUnavailable as exc:
                 check(False, "pseudo console could be created: %s" % exc)
             finally:
-                # TEMPORARY: the helper's stderr diagnostic
-                for suffix in (".diag", ".probe"):
-                    try:
-                        with open(out_path + suffix) as f:
-                            print("INFO diag%s: %s" % (suffix, f.read().replace("\n", " | ")), flush=True)
-                    except OSError:
-                        print("INFO diag%s: missing" % suffix, flush=True)
-                    try:
-                        os.remove(out_path + suffix)
-                    except OSError:
-                        pass
                 os.remove(out_path)
 
         events = []

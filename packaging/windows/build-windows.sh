@@ -4,12 +4,17 @@
 # Run from an MSYS2 "MINGW64" shell in the repository:
 #     packaging/windows/build-windows.sh
 # Output in dist/windows/:
-#     jdupes-gui-setup.exe      installer (Start menu shortcut, uninstaller)
-#     jdupes-gui-portable.zip   the same folder, no installation needed
+#     jdupes-gui-setup-<version>.exe      installer (Start menu shortcut, uninstaller)
+#     jdupes-gui-portable-<version>.zip   the same folder, no installation needed
+# APP_VERSION must be a semantic version, e.g. 1.0.0 or 1.0.0-beta.1.
 set -euo pipefail
 
 JDUPES_VERSION=1.27.3
-APP_VERSION=${APP_VERSION:-1.0.0}
+APP_VERSION=${APP_VERSION:?set APP_VERSION to a semantic version, e.g. 1.0.0-beta.1}
+if ! printf '%s' "$APP_VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+    echo "not a semantic version: $APP_VERSION" >&2
+    exit 1
+fi
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 HERE=$ROOT/packaging/windows
 OUT=$ROOT/dist/windows
@@ -88,7 +93,7 @@ rm -rf "$STAGE/lib/$PY_DIR/test" "$STAGE/lib/$PY_DIR/idlelib" "$STAGE/lib/$PY_DI
 
 # 4. Installer and portable archive.
 makensis -DSTAGE="$(cygpath -w "$STAGE")" -DVERSION="$APP_VERSION" \
-    -DOUTFILE="$(cygpath -w "$OUT/jdupes-gui-setup.exe")" "$HERE/installer.nsi"
-(cd "$OUT" && zip -qr jdupes-gui-portable.zip jdupes-gui)
+    -DOUTFILE="$(cygpath -w "$OUT/jdupes-gui-setup-$APP_VERSION.exe")" "$HERE/installer.nsi"
+(cd "$OUT" && zip -qr "jdupes-gui-portable-$APP_VERSION.zip" jdupes-gui)
 
-echo "Built $OUT/jdupes-gui-setup.exe"
+echo "Built $OUT/jdupes-gui-setup-$APP_VERSION.exe and $OUT/jdupes-gui-portable-$APP_VERSION.zip"

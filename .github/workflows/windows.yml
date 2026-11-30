@@ -1,9 +1,17 @@
-name: Windows build
+name: Windows release build
 
+# Manual only. Start it from the Actions tab (or `gh workflow run`), on the branch
+# or tag you want to build, and give the version as a semantic version such as
+# 1.0.0 or 1.0.0-beta.1. The installer and the portable zip are uploaded as
+# artifacts named with that version.
 on:
   workflow_dispatch:
-  push:
-    branches: ["claude/**"]
+    inputs:
+      version:
+        description: "Semantic version, e.g. 1.0.0 or 1.0.0-beta.1"
+        required: true
+        default: "1.0.0-beta.1"
+        type: string
 
 permissions:
   contents: read
@@ -16,6 +24,16 @@ jobs:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check the version is a semantic version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "not a semantic version: $VERSION" >&2
+            exit 1
+          fi
 
       - name: Install MSYS2 MINGW64 toolchain
         uses: msys2/setup-msys2@v2
@@ -33,7 +51,9 @@ jobs:
             curl
             zip
 
-      - name: Build installer and portable folder
+      - name: Build installer and portable zip
+        env:
+          APP_VERSION: ${{ inputs.version }}
         run: packaging/windows/build-windows.sh
 
       - name: Smoke test (real jdupes runs, pseudo console, links)
@@ -50,12 +70,11 @@ jobs:
           dist/windows/jdupes-gui/python.exe -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version())"
           dist/windows/jdupes-gui/jdupes.exe -v
 
-      - name: Upload build
-        if: always()
+      - name: Upload release build
         uses: actions/upload-artifact@v4
         with:
-          name: jdupes-gui-windows
+          name: jdupes-gui-windows-${{ inputs.version }}
           path: |
-            dist/windows/jdupes-gui-setup.exe
-            dist/windows/jdupes-gui-portable.zip
+            dist/windows/jdupes-gui-setup-${{ inputs.version }}.exe
+            dist/windows/jdupes-gui-portable-${{ inputs.version }}.zip
           if-no-files-found: error
