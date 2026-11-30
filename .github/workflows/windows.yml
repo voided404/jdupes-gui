@@ -75,6 +75,21 @@ jobs:
           dist/windows/jdupes-gui/python.exe -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version())"
           dist/windows/jdupes-gui/jdupes.exe -v
 
+      - name: Diagnose the GTK import in the clean environment the shortcut uses
+        shell: pwsh
+        run: |
+          $folder = (Resolve-Path "dist\windows\jdupes-gui").Path
+          $env:PATH = "$folder;$env:PATH"
+          $env:GI_TYPELIB_PATH = Join-Path $folder "lib\girepository-1.0"
+          $env:XDG_DATA_DIRS = Join-Path $folder "share"
+          $env:GSETTINGS_SCHEMA_DIR = Join-Path $folder "share\glib-2.0\schemas"
+          Write-Output "PATH: $env:PATH"
+          Write-Output "typelibs:"
+          Get-ChildItem (Join-Path $folder "lib\girepository-1.0") | ForEach-Object { Write-Output ("  " + $_.Name) }
+          Write-Output "DLLs in the app folder: $((Get-ChildItem $folder -Filter *.dll).Count)"
+          & (Join-Path $folder "python.exe") -c "import gi; print('gi from', gi.__file__); gi.require_version('Gtk','3.0'); from gi.repository import Gtk; print('Gtk', Gtk.get_major_version(), Gtk.get_minor_version())" 2>&1
+          Write-Output "exit=$LASTEXITCODE"
+
       - name: Launch the installed app as the shortcut does and check it opens a window
         shell: pwsh
         run: |
