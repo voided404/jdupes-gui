@@ -24,6 +24,9 @@ if not IS_WINDOWS:
 #   Scanning: 212 files, 2 items (in 3 specified)
 #   Progress [174/212, 3 pairs matched] 82%
 JDUPES_SCAN_RE = re.compile(r"^Scanning: (\d+) files?, (\d+) \w+")
+# jdupes' scan and progress text. Its redraws can reach the parser in pieces (the
+# pseudo console re-renders them), so these fragments are never messages.
+JDUPES_PROGRESS_TEXT_RE = re.compile(r"\(in \d+ specified\)|pairs? matched")
 JDUPES_HASH_RE = re.compile(r"^Progress \[(\d+)/(\d+), (\d+) pairs? matched\] (\d+)%")
 
 RESULT_BATCH_SIZE = 1000      # result groups added to the tree per idle callback
@@ -88,7 +91,7 @@ class JdupesStderrParser:
             progress = parse_jdupes_progress(segment)
             if progress:
                 self._send(progress)
-            elif segment.strip():
+            elif segment.strip() and not JDUPES_PROGRESS_TEXT_RE.search(segment):
                 self.messages.append(segment.strip())
 
     def _send(self, progress):

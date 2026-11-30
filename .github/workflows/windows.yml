@@ -61,20 +61,6 @@ jobs:
           APP_VERSION: ${{ inputs.version }}
         run: packaging/windows/build-windows.sh
 
-      - name: Smoke test (real jdupes runs, pseudo console, links)
-        run: |
-          # The installed app puts its own folder on PATH (launcher); do the same here
-          # so the smoke test runs the jdupes.exe that is shipped.
-          export PATH="$PATH:$(cygpath -u "$PWD/dist/windows/jdupes-gui")"
-          python packaging/windows/smoke_test.py jdupes-gui
-
-      - name: Check the bundled runtime imports GTK
-        run: |
-          export GI_TYPELIB_PATH="$(cygpath -w dist/windows/jdupes-gui/lib/girepository-1.0)"
-          export XDG_DATA_DIRS="$(cygpath -w dist/windows/jdupes-gui/share)"
-          dist/windows/jdupes-gui/python.exe -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version())"
-          dist/windows/jdupes-gui/jdupes.exe -v
-
       - name: Diagnose the GTK import in the clean environment the shortcut uses
         shell: pwsh
         run: |
@@ -91,6 +77,20 @@ jobs:
           Get-ChildItem $folder -Filter "*.dll" | Where-Object { $_.Name -match "^(libgtk|libgdk|libatk|libpango|libgio|libglib|libgobject|libcairo)" } | ForEach-Object { Write-Output ("  " + $_.Name) }
           & (Join-Path $folder "python.exe") "packaging\windows\gi_probe.py" 2>&1
           Write-Output "exit=$LASTEXITCODE"
+
+      - name: Smoke test (real jdupes runs, pseudo console, links)
+        run: |
+          # The installed app puts its own folder on PATH (launcher); do the same here
+          # so the smoke test runs the jdupes.exe that is shipped.
+          export PATH="$PATH:$(cygpath -u "$PWD/dist/windows/jdupes-gui")"
+          python packaging/windows/smoke_test.py jdupes-gui
+
+      - name: Check the bundled runtime imports GTK
+        run: |
+          export GI_TYPELIB_PATH="$(cygpath -w dist/windows/jdupes-gui/lib/girepository-1.0)"
+          export XDG_DATA_DIRS="$(cygpath -w dist/windows/jdupes-gui/share)"
+          dist/windows/jdupes-gui/python.exe -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version())"
+          dist/windows/jdupes-gui/jdupes.exe -v
 
       - name: Launch the installed app as the shortcut does and check it opens a window
         shell: pwsh
