@@ -43,6 +43,12 @@ def main():
     scanned = set()
     needed = set()
     queue = [os.path.abspath(r) for r in roots]
+    # A DLL named as a root is needed too, not only what it imports. libgtk-3-0.dll
+    # is named this way: nothing imports GTK, so without this it was never copied.
+    for root in roots:
+        name = os.path.basename(root).lower()
+        if name.endswith(".dll") and name in available:
+            needed.add(os.path.abspath(available[name]))
     while queue:
         path = queue.pop()
         if path in scanned:
