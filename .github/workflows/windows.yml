@@ -87,7 +87,9 @@ jobs:
           Write-Output "typelibs:"
           Get-ChildItem (Join-Path $folder "lib\girepository-1.0") | ForEach-Object { Write-Output ("  " + $_.Name) }
           Write-Output "DLLs in the app folder: $((Get-ChildItem $folder -Filter *.dll).Count)"
-          & (Join-Path $folder "python.exe") -c "import gi; print('gi from', gi.__file__); gi.require_version('Gtk','3.0'); from gi.repository import Gtk; print('Gtk', Gtk.get_major_version(), Gtk.get_minor_version())" 2>&1
+          Write-Output "GTK-family DLLs in the app folder:"
+          Get-ChildItem $folder -Filter "*.dll" | Where-Object { $_.Name -match "^(libgtk|libgdk|libatk|libpango|libgio|libglib|libgobject|libcairo)" } | ForEach-Object { Write-Output ("  " + $_.Name) }
+          & (Join-Path $folder "python.exe") "packaging\windows\gi_probe.py" 2>&1
           Write-Output "exit=$LASTEXITCODE"
 
       - name: Launch the installed app as the shortcut does and check it opens a window
