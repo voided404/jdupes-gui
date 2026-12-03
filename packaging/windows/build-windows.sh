@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Build the Windows installer for jdupes-gui.
+# Build the portable Windows release of jdupes-gui.
 #
 # Run from an MSYS2 "MINGW64" shell in the repository:
 #     packaging/windows/build-windows.sh
 # Output in dist/windows/:
-#     jdupes-gui-setup-<version>.exe      installer (Start menu shortcut, uninstaller)
-#     jdupes-gui-portable-<version>.zip   the same folder, no installation needed
+#     jdupes-gui/                         the program folder: double-click jdupes-gui.exe
+#                                         (auto-dedupe manager: autodedupe-manager.exe)
+#     jdupes-gui-portable-<version>.zip   that folder, zipped for distribution
 # APP_VERSION must be a semantic version, e.g. 1.0.0 or 1.0.0-beta.1.
 set -euo pipefail
 
@@ -30,7 +31,6 @@ pacman -S --needed --noconfirm \
     mingw-w64-x86_64-gcc \
     make \
     mingw-w64-x86_64-make \
-    mingw-w64-x86_64-nsis \
     zip
 
 # send2trash is not in the pacman repositories the runner resolves, so it is
@@ -98,9 +98,12 @@ cp "$ROOT/autodedupe/autodedupe-manager" "$ROOT/autodedupe/autodedupe-tray" \
 # Drop test and development folders that are not needed at run time.
 rm -rf "$STAGE/lib/$PY_DIR/test" "$STAGE/lib/$PY_DIR/idlelib" "$STAGE/lib/$PY_DIR/ensurepip"
 
-# 4. Installer and portable archive.
-makensis -DSTAGE="$(cygpath -w "$STAGE")" -DVERSION="$APP_VERSION" \
-    -DOUTFILE="$(cygpath -w "$OUT/jdupes-gui-setup-$APP_VERSION.exe")" "$HERE/installer.nsi"
+# 4. Launchers. jdupes-gui.exe starts pythonw.exe on jdupes-gui.pyw; the copy named
+#    autodedupe-manager.exe opens the auto-dedupe manager. Only Windows system DLLs are needed.
+gcc -O2 -municode -mwindows -Wall "$HERE/launcher.c" -o "$STAGE/jdupes-gui.exe" -luser32
+cp "$STAGE/jdupes-gui.exe" "$STAGE/autodedupe-manager.exe"
+
+# 5. Portable archive: unzip it anywhere and double-click jdupes-gui.exe.
 (cd "$OUT" && zip -qr "jdupes-gui-portable-$APP_VERSION.zip" jdupes-gui)
 
-echo "Built $OUT/jdupes-gui-setup-$APP_VERSION.exe and $OUT/jdupes-gui-portable-$APP_VERSION.zip"
+echo "Built $STAGE (double-click jdupes-gui.exe) and $OUT/jdupes-gui-portable-$APP_VERSION.zip"

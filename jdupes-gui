@@ -467,10 +467,24 @@ def parse_jdupes_groups(output):
     return groups
 	
 
+def find_jdupes():
+    """Path of the jdupes to run, or None. A jdupes.exe bundled next to this script
+    (the Windows build) is used first; otherwise jdupes is looked up on PATH."""
+    import shutil
+    if IS_WINDOWS:
+        bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jdupes.exe")
+        if os.path.isfile(bundled):
+            return bundled
+    return shutil.which("jdupes")
+
+
 def find_jdupes_version():
     """Return jdupes' version line, or None if jdupes cannot be run."""
+    jdupes = find_jdupes()
+    if jdupes is None:
+        return None
     try:
-        result = subprocess.run(["jdupes", "-v"], capture_output=True, **SUBPROCESS_KW)
+        result = subprocess.run([jdupes, "-v"], capture_output=True, **SUBPROCESS_KW)
     except OSError:
         return None
     text = result.stdout.decode("utf-8", errors="replace").split("\n")[0].strip()
@@ -813,7 +827,7 @@ class SecondSection(Gtk.Box):
 
     def generate_command(self, quiet=False):
 
-        command = ["jdupes"]
+        command = [find_jdupes() or "jdupes"]
         if quiet:
             command.append("-q") #quiet: hide jdupes' progress indicator
         command.append("-S") #size

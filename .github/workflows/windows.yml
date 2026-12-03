@@ -2,8 +2,8 @@ name: Windows release build
 
 # Manual only. Start it from the Actions tab (or `gh workflow run`), on the branch
 # or tag you want to build, and give the version as a semantic version such as
-# 1.0.0 or 1.0.0-beta.1. The installer and the portable zip are uploaded as
-# artifacts named with that version.
+# 1.0.0 or 1.0.0-beta.1. The portable zip is uploaded as an artifact named with
+# that version.
 on:
   workflow_dispatch:
     inputs:
@@ -51,12 +51,11 @@ jobs:
             mingw-w64-x86_64-gtk3
             mingw-w64-x86_64-python-pip
             mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-nsis
             make
             curl
             zip
 
-      - name: Build installer and portable zip
+      - name: Build portable zip
         env:
           APP_VERSION: ${{ inputs.version }}
         run: packaging/windows/build-windows.sh
@@ -92,14 +91,13 @@ jobs:
           dist/windows/jdupes-gui/python.exe -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk; print('GTK', Gtk.get_major_version(), Gtk.get_minor_version())"
           dist/windows/jdupes-gui/jdupes.exe -v
 
-      - name: Launch the installed app as the shortcut does and check it opens a window
+      - name: Double-click the launcher exe and check it opens a window
         shell: pwsh
         run: |
           $folder = (Resolve-Path "dist\windows\jdupes-gui").Path
           $log = Join-Path $env:LOCALAPPDATA "jdupes-gui\launch.log"
           Remove-Item $log -ErrorAction SilentlyContinue
-          $proc = Start-Process -FilePath (Join-Path $folder "pythonw.exe") `
-            -ArgumentList ('"' + (Join-Path $folder "jdupes-gui.pyw") + '"') `
+          $proc = Start-Process -FilePath (Join-Path $folder "jdupes-gui.exe") `
             -WorkingDirectory $folder -PassThru
           Start-Sleep -Seconds 25
           $proc.Refresh()
@@ -120,7 +118,6 @@ jobs:
         with:
           name: jdupes-gui-windows-${{ inputs.version }}
           path: |
-            dist/windows/jdupes-gui-setup-${{ inputs.version }}.exe
             dist/windows/jdupes-gui-portable-${{ inputs.version }}.zip
           if-no-files-found: error
 
@@ -138,7 +135,6 @@ jobs:
           gh release create "$tag" \
             --target "$GITHUB_SHA" \
             --title "jdupes-gui $VERSION" \
-            --notes "Windows build of jdupes-gui $VERSION: the installer and the portable zip." \
+            --notes "Windows build of jdupes-gui $VERSION: unzip and double-click jdupes-gui.exe." \
             "${flags[@]}" \
-            "dist/windows/jdupes-gui-setup-$VERSION.exe" \
             "dist/windows/jdupes-gui-portable-$VERSION.zip"
