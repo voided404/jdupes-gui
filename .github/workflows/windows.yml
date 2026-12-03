@@ -94,24 +94,32 @@ jobs:
       - name: Double-click the launcher exe and check it opens a window
         shell: pwsh
         run: |
+          # The launcher starts pythonw.exe and exits straight away, so look for the app's
+          # own pythonw process (started from the app folder) that has a window.
           $folder = (Resolve-Path "dist\windows\jdupes-gui").Path
           $log = Join-Path $env:LOCALAPPDATA "jdupes-gui\launch.log"
           Remove-Item $log -ErrorAction SilentlyContinue
-          $proc = Start-Process -FilePath (Join-Path $folder "jdupes-gui.exe") `
+          $launcher = Start-Process -FilePath (Join-Path $folder "jdupes-gui.exe") `
             -WorkingDirectory $folder -PassThru
-          Start-Sleep -Seconds 25
-          $proc.Refresh()
+          $launcher.WaitForExit(20000) | Out-Null
+          Write-Output "launcher exit code: $($launcher.ExitCode)"
           $shown = $false
-          if (-not $proc.HasExited) {
-            $shown = ($proc.MainWindowHandle -ne 0)
-            Stop-Process -Id $proc.Id -Force
+          $deadline = (Get-Date).AddSeconds(30)
+          while (-not $shown -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+            $mine = Get-Process pythonw -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -and $_.Path.StartsWith($folder, [StringComparison]::OrdinalIgnoreCase) }
+            $shown = [bool]($mine | Where-Object { $_.MainWindowHandle -ne 0 })
           }
+          Get-Process pythonw -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($folder, [StringComparison]::OrdinalIgnoreCase) } |
+            Stop-Process -Force -ErrorAction SilentlyContinue
           if (Test-Path $log) { Get-Content $log }
           if (-not $shown) {
-            Write-Error "the installed app did not open a window (exited: $($proc.HasExited))"
+            Write-Error "jdupes-gui.exe did not open a window"
             exit 1
           }
-          Write-Output "PASS the installed app opened a window"
+          Write-Output "PASS jdupes-gui.exe opened a window"
 
       - name: Upload release build
         uses: actions/upload-artifact@v4
